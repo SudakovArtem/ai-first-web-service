@@ -9,9 +9,10 @@
   "scripts": {
     "start": "node src/server.ts",
     "dev": "node --watch src/server.ts",
-    "lint": "biome lint src",
+    "lint": "biome lint src test",
     "typecheck": "tsc --noEmit",
-    "check": "npm run lint && npm run typecheck"
+    "test": "node --test",
+    "check": "npm run lint && npm run typecheck && npm test"
   },
   "dependencies": {
     "fastify": "^5.12.8"
