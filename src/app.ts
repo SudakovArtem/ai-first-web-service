@@ -1,15 +1,5 @@
-import { randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
-
-type NewTicket = {
-  title: string;
-  description: string;
-};
-
-type Ticket = NewTicket & {
-  id: string;
-  createdAt: string;
-};
+import { createTicketStore, type NewTicket } from './tickets.ts';
 
 const newTicketSchema = {
   type: 'object',
@@ -21,35 +11,45 @@ const newTicketSchema = {
   },
 };
 
+const ticketIdSchema = {
+  type: 'object',
+  properties: {
+    id: { type: 'string', format: 'uuid', maxLength: 36 },
+  },
+};
+
 export function buildApp() {
   const app = Fastify({
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
     bodyLimit: 32 * 1024,
   });
 
-  const tickets: Ticket[] = [];
+  const ticketStore = createTicketStore();
 
   app.removeContentTypeParser('text/plain');
 
   app.get('/health', () => ({ status: 'ok' }));
 
-  app.get('/tickets', () => ({ tickets }));
+  app.get('/tickets', () => ({ tickets: ticketStore.list() }));
+
+  app.get<{ Params: { id: string } }>(
+    '/tickets/:id/status',
+    { schema: { params: ticketIdSchema } },
+    async ({ params }, reply) => {
+      const status = ticketStore.getStatus(params.id);
+
+      if (!status) {
+        return reply.code(404).send({ error: 'Ticket not found' });
+      }
+
+      return status;
+    },
+  );
 
   app.post<{ Body: NewTicket }>(
     '/tickets',
     { schema: { body: newTicketSchema } },
-    async ({ body }, reply) => {
-      const ticket: Ticket = {
-        id: randomUUID(),
-        title: body.title.trim(),
-        description: body.description.trim(),
-        createdAt: new Date().toISOString(),
-      };
-
-      tickets.push(ticket);
-
-      return reply.code(201).send(ticket);
-    },
+    async ({ body }, reply) => reply.code(201).send(ticketStore.create(body)),
   );
 
   return app;

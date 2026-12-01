@@ -32,3 +32,5 @@ logs
 # Check outputs
 coverage/
 *.tsbuildinfo
+
+temp
