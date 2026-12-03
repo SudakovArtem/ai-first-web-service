@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
 
+const whitespaceCharacters = '\\p{White_Space}\\uFEFF';
+const whitespace = `[${whitespaceCharacters}]`;
+
+export const TICKET_TEXT_PATTERN = `[^${whitespaceCharacters}]`;
+
+const edgeWhitespace = new RegExp(`^${whitespace}+|(?<=${TICKET_TEXT_PATTERN})${whitespace}+$`, 'gu');
+
 export type NewTicket = {
   title: string;
   description: string;
@@ -22,8 +29,8 @@ export function createTicketStore() {
     create(input: NewTicket): Ticket {
       const ticket: Ticket = {
         id: randomUUID(),
-        title: input.title.trim(),
-        description: input.description.trim(),
+        title: input.title.replace(edgeWhitespace, ''),
+        description: input.description.replace(edgeWhitespace, ''),
         createdAt: new Date().toISOString(),
       };
 
