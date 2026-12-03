@@ -29,11 +29,11 @@ export function createTicketStore() {
 
       tickets.set(ticket.id, ticket);
 
-      return ticket;
+      return { ...ticket };
     },
 
     list(): Ticket[] {
-      return Array.from(tickets.values());
+      return Array.from(tickets.values(), (ticket) => ({ ...ticket }));
     },
 
     getStatus(id: string): TicketStatus | undefined {
