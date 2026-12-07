@@ -4,15 +4,16 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": "^24 || >=26"
   },
   "scripts": {
     "start": "node src/server.ts",
     "dev": "node --watch src/server.ts",
-    "lint": "biome lint src test",
+    "lint": "biome lint src test .dependency-cruiser.js",
+    "lint:architecture": "depcruise --config .dependency-cruiser.js src",
     "typecheck": "tsc --noEmit",
     "test": "node --test",
-    "check": "npm run lint && npm run typecheck && npm test"
+    "check": "npm run lint && npm run lint:architecture && npm run typecheck && npm test"
   },
   "dependencies": {
     "fastify": "^5.12.8"
@@ -20,6 +21,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",
     "@types/node": "^24.0.0",
+    "dependency-cruiser": "18.9.0",
     "fast-check": "^4.11.0",
     "typescript": "^5.9.3"
   }

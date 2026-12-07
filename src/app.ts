@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
-import { createTicketStore, TICKET_TEXT_PATTERN, type NewTicket } from './tickets.ts';
+import { type NewTicket, TICKET_TEXT_PATTERN } from './domain/ticket.ts';
+import { createTicketStore } from './infrastructure/ticket-store.ts';
 
 const newTicketSchema = {
   type: 'object',
@@ -18,13 +19,11 @@ const ticketIdSchema = {
   },
 };
 
-export function buildApp() {
+export function buildApp(ticketStore = createTicketStore()) {
   const app = Fastify({
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
     bodyLimit: 32 * 1024,
   });
-
-  const ticketStore = createTicketStore();
 
   app.removeContentTypeParser('text/plain');
 

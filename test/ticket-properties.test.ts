@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fc from 'fast-check';
 import { buildApp } from '../src/app.ts';
+import type { Ticket } from '../src/domain/ticket.ts';
+import { createTicketStore } from '../src/infrastructure/ticket-store.ts';
 
 const whitespaceCharacters = [
   '\t',
@@ -60,37 +62,36 @@ test('POST /tickets rejects fields made entirely of Unicode whitespace', async (
   assert.deepEqual(list.json(), { tickets: [] });
 });
 
-test('tickets preserve Unicode text between the first and last non-whitespace characters', async () => {
+test('tickets preserve Unicode text between the first and last non-whitespace characters', async (t) => {
+  const tickets = new Map<string, Ticket>();
+  const app = buildApp(createTicketStore(tickets));
+  t.after(() => app.close());
+
   await fc.assert(
     fc.asyncProperty(
       fc.record({ title: unicodeText, description: unicodeText }),
       padding,
       padding,
       async (expectedText, leading, trailing) => {
-        const app = buildApp();
+        tickets.clear();
+        const created = await app.inject({
+          method: 'POST',
+          url: '/tickets',
+          headers: { 'content-type': 'application/json' },
+          payload: JSON.stringify({
+            title: `${leading}${expectedText.title}${trailing}`,
+            description: `${leading}${expectedText.description}${trailing}`,
+          }),
+        });
 
-        try {
-          const created = await app.inject({
-            method: 'POST',
-            url: '/tickets',
-            headers: { 'content-type': 'application/json' },
-            payload: JSON.stringify({
-              title: `${leading}${expectedText.title}${trailing}`,
-              description: `${leading}${expectedText.description}${trailing}`,
-            }),
-          });
+        assert.equal(created.statusCode, 201);
+        const ticket = created.json();
+        const expected = { ...expectedText, id: ticket.id, createdAt: ticket.createdAt };
+        assert.deepEqual(ticket, expected);
 
-          assert.equal(created.statusCode, 201);
-          const ticket = created.json();
-          const expected = { ...expectedText, id: ticket.id, createdAt: ticket.createdAt };
-          assert.deepEqual(ticket, expected);
-
-          const list = await app.inject({ method: 'GET', url: '/tickets' });
-          assert.equal(list.statusCode, 200);
-          assert.deepEqual(list.json(), { tickets: [expected] });
-        } finally {
-          await app.close();
-        }
+        const list = await app.inject({ method: 'GET', url: '/tickets' });
+        assert.equal(list.statusCode, 200);
+        assert.deepEqual(list.json(), { tickets: [expected] });
       },
     ),
     {
