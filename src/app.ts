@@ -1,13 +1,13 @@
 import Fastify from 'fastify';
-import { createTicketStore, type NewTicket } from './tickets.ts';
+import { createTicketStore, TICKET_TEXT_PATTERN, type NewTicket } from './tickets.ts';
 
 const newTicketSchema = {
   type: 'object',
   required: ['title', 'description'],
   additionalProperties: false,
   properties: {
-    title: { type: 'string', maxLength: 160, pattern: '\\S' },
-    description: { type: 'string', maxLength: 2000, pattern: '\\S' },
+    title: { type: 'string', maxLength: 160, pattern: TICKET_TEXT_PATTERN },
+    description: { type: 'string', maxLength: 2000, pattern: TICKET_TEXT_PATTERN },
   },
 };
 

@@ -13,8 +13,10 @@ src/
   server.ts        Запуск HTTP-сервера
   tickets.ts       Создание и хранение тикетов в памяти, поиск статуса
 test/
-  health.test.ts   Проверка состояния API
-  tickets.test.ts  Создание, валидация и чтение тикетов
+  health.test.ts             Проверка состояния API
+  tickets.test.ts            HTTP-контракт тикетов
+  ticket-store.test.ts       Поведение публичных методов хранилища
+  ticket-properties.test.ts  Генеративные проверки HTTP-контракта
 docs/specs/
   01-core-module.md  Контракт и ограничения модуля тикетов
 ```
@@ -32,5 +34,5 @@ docs/specs/
 
 - `npm ci` — установка зависимостей из lockfile.
 - `npm start` — локальный запуск API.
-- `npm test` — HTTP-тесты через `app.inject()`.
+- `npm test` — HTTP-тесты через `app.inject()`, юнит-тесты хранилища и генеративные тесты fast-check.
 - `npm run check` — линтинг, проверка типов и тесты после правок.
