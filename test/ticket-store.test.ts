@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createTicketStore } from '../src/tickets.ts';
+import { createTicketStore } from '../src/infrastructure/ticket-store.ts';
 
 test('ticket storage trims Unicode whitespace at the edges of text', () => {
   const store = createTicketStore();

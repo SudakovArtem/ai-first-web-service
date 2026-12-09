@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { inspect } from 'node:util';
+import { loadConfig } from '../src/infrastructure/config.ts';
+
+test('invalid PORT is rejected without disclosing configuration values', () => {
+  const secret = 'synthetic-llm-credential';
+
+  for (const port of [secret, 'x3000', '3000x', '65536']) {
+    assert.throws(
+      () => loadConfig({ PORT: port, LLM_API_KEY: secret }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /PORT/);
+        assert.ok(!(error.stack ?? error.message).includes(secret));
+        return true;
+      },
+    );
+  }
+});
+
+test('config keeps the default port and accepts the endpoints of the port range without a key', () => {
+  assert.deepEqual(loadConfig({}), { port: 3000, llmApiKey: undefined });
+  assert.equal(loadConfig({ PORT: '0' }).port, 0);
+  assert.equal(loadConfig({ PORT: '65535' }).port, 65_535);
+});
+
+test('only explicit access reveals the LLM credential', () => {
+  const secret = 'synthetic-llm-credential';
+  const config = loadConfig({ PORT: '3001', LLM_API_KEY: secret });
+
+  assert.equal(config.port, 3001);
+  assert.equal(config.llmApiKey?.reveal(), secret);
+  assert.equal(JSON.stringify(config), '{"port":3001,"llmApiKey":"[REDACTED]"}');
+  assert.ok(!inspect(config, { showHidden: true }).includes(secret));
+});

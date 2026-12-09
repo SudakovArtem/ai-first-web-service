@@ -116,6 +116,23 @@ test('POST /tickets rejects text/plain', async (t) => {
   assert.equal(response.statusCode, 415);
 });
 
+test('POST /tickets rejects a body over 32 KiB before saving a ticket', async (t) => {
+  const app = buildApp();
+  t.after(() => app.close());
+
+  const ticket = JSON.stringify({ title: 'Settings disappear', description: 'Old values return.' });
+  const response = await app.inject({
+    method: 'POST',
+    url: '/tickets',
+    headers: { 'content-type': 'application/json' },
+    payload: ticket.padEnd(32 * 1024 + 1),
+  });
+
+  assert.equal(response.statusCode, 413);
+  const list = await app.inject({ method: 'GET', url: '/tickets' });
+  assert.deepEqual(list.json(), { tickets: [] });
+});
+
 test('GET /tickets/:id/status reports that a stored ticket was received regardless of UUID casing', async (t) => {
   const app = buildApp();
   t.after(() => app.close());
