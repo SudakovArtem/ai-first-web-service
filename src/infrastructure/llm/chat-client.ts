@@ -1,0 +1,186 @@
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { setTimeout as delay } from 'node:timers/promises';
+import { z } from 'zod';
+import { LLMContractError, LLMUnavailableError } from '../../domain/triage-classifier.ts';
+import type { LlmConfig } from '../config.ts';
+
+const toolCallSchema = z.object({
+  id: z.string().min(1).max(128),
+  type: z.literal('function'),
+  function: z.object({ name: z.string().min(1).max(128), arguments: z.string() }),
+});
+
+const completionSchema = z.object({
+  choices: z.array(z.object({
+    finish_reason: z.string(),
+    message: z.object({
+      content: z.string().nullish(),
+      refusal: z.string().nullish(),
+      tool_calls: z.array(toolCallSchema).nullish(),
+    }),
+  })).nonempty(),
+  usage: z.object({
+    prompt_tokens: z.number().int().nonnegative(),
+    completion_tokens: z.number().int().nonnegative(),
+  }).nullish(),
+});
+
+export type ToolCall = z.infer<typeof toolCallSchema>;
+export type ChatMessage =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: null; tool_calls: ToolCall[] }
+  | { role: 'tool'; tool_call_id: string; content: string };
+
+type ChatRequest = {
+  messages: ChatMessage[];
+  tools?: { type: 'function'; function: { name: string; description: string; parameters: object; strict: true } }[];
+  response_format?: { type: 'json_schema'; json_schema: { name: string; strict: true; schema: object } };
+};
+
+export type CompleteChat = (
+  payload: ChatRequest,
+  signal?: AbortSignal,
+) => Promise<z.infer<typeof completionSchema>['choices'][number]>;
+
+const maxResponseBytes = 128 * 1024;
+const maxTokens = 768;
+const maxTransportRetries = 2;
+const transientNetworkErrors = new Set([
+  'ABORT_ERR',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'ENETUNREACH',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+
+export class HttpStatusError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`Provider HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+function canRetry(error: unknown): boolean {
+  if (error instanceof HttpStatusError) {
+    return error.status === 429 || (error.status >= 500 && error.status < 600);
+  }
+
+  return error instanceof Error && 'code' in error &&
+    typeof error.code === 'string' && transientNetworkErrors.has(error.code);
+}
+
+async function readJson(response: IncomingMessage): Promise<unknown> {
+  const status = response.statusCode ?? 0;
+  if (status < 200 || status >= 300) {
+    response.destroy();
+    throw new HttpStatusError(status);
+  }
+
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of response) {
+    bytes += chunk.length;
+    if (bytes > maxResponseBytes) {
+      throw new LLMContractError('invalid_output');
+    }
+    chunks.push(chunk);
+  }
+
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new LLMContractError('invalid_output');
+  }
+}
+
+function requestJson(config: LlmConfig, body: string, signal?: AbortSignal): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const secure = config.endpoint.protocol === 'https:';
+    const request = secure ? httpsRequest : httpRequest;
+    const deadline = AbortSignal.timeout(config.timeoutMs);
+    const req = request(config.endpoint, {
+      method: 'POST',
+      agent: false,
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey.reveal()}` } : {}),
+      },
+    }, (response) => void readJson(response).then(resolve, reject));
+
+    const connectTimer = setTimeout(() => {
+      req.destroy(Object.assign(new Error('LLM connection timed out'), { code: 'ETIMEDOUT' }));
+    }, Math.min(5000, config.timeoutMs));
+    req.once('socket', (socket) => {
+      socket.once(secure ? 'secureConnect' : 'connect', () => clearTimeout(connectTimer));
+    });
+    req.once('close', () => clearTimeout(connectTimer));
+    req.once('error', reject);
+    req.end(body);
+  });
+}
+
+function failureLabel(error: unknown, signal?: AbortSignal) {
+  if (signal?.aborted) {
+    return 'cancelled';
+  }
+  if (error instanceof HttpStatusError) {
+    return error.status;
+  }
+  return error instanceof LLMContractError ? 'contract' : 'network';
+}
+
+async function completeAttempt(config: LlmConfig, send: typeof requestJson, body: string, signal?: AbortSignal) {
+  const start = performance.now();
+  let usage: z.infer<typeof completionSchema>['usage'];
+  let failure: ReturnType<typeof failureLabel> | undefined;
+  try {
+    const response = completionSchema.safeParse(await send(config, body, signal));
+    if (!response.success) {
+      throw new LLMContractError('invalid_output');
+    }
+    usage = response.data.usage;
+    return response.data.choices[0];
+  } catch (error) {
+    failure = failureLabel(error, signal);
+    throw error;
+  } finally {
+    console.info(JSON.stringify({
+      model: config.model,
+      latency_ms: Math.round(performance.now() - start),
+      input_tokens: usage?.prompt_tokens ?? null,
+      output_tokens: usage?.completion_tokens ?? null,
+      failure,
+    }));
+  }
+}
+
+export function createChatClient(config: LlmConfig, send = requestJson): CompleteChat {
+  return async (payload, signal) => {
+    const body = JSON.stringify({ model: config.model, max_tokens: maxTokens, temperature: 0, ...payload });
+    for (let attempt = 0; attempt <= maxTransportRetries; attempt += 1) {
+      signal?.throwIfAborted();
+      try {
+        return await completeAttempt(config, send, body, signal);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (error instanceof LLMContractError) {
+          throw error;
+        }
+        if (!canRetry(error) || attempt === maxTransportRetries) {
+          break;
+        }
+      }
+      await delay(250 * 2 ** attempt, undefined, { signal });
+    }
+    throw new LLMUnavailableError();
+  };
+}

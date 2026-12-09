@@ -31,6 +31,21 @@ test('only explicit access reveals the LLM credential', () => {
 
   assert.equal(config.port, 3001);
   assert.equal(config.llmApiKey?.reveal(), secret);
+  assert.equal(`${config.llmApiKey}`, '[REDACTED]');
   assert.equal(JSON.stringify(config), '{"port":3001,"llmApiKey":"[REDACTED]"}');
   assert.ok(!inspect(config, { showHidden: true }).includes(secret));
+});
+
+test('LLM configuration supports loopback Ollama and rejects insecure remote URLs', () => {
+  const config = loadConfig({
+    LLM_BASE_URL: 'http://localhost:11434/v1/',
+    LLM_MODEL: 'qwen2.5:7b',
+    LLM_TIMEOUT_SECONDS: '45',
+  });
+  assert.equal(config.llm?.endpoint.href, 'http://localhost:11434/v1/chat/completions');
+  assert.equal(config.llm?.timeoutMs, 45_000);
+  assert.equal(config.llm?.apiKey, undefined);
+  assert.throws(() => loadConfig({ LLM_MODEL: 'model', LLM_API_KEY: 'synthetic-llm-credential' }), /LLM_BASE_URL/);
+  assert.throws(() => loadConfig({ LLM_BASE_URL: 'http://example.test/v1', LLM_MODEL: 'model' }), /LLM_BASE_URL/);
+  assert.throws(() => loadConfig({ LLM_MODEL: 'model', LLM_TIMEOUT_SECONDS: '0' }), /LLM_TIMEOUT_SECONDS/);
 });
