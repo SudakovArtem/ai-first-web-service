@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { loadConfig } from '../src/infrastructure/config.ts';
+import { createChatClient, HttpStatusError } from '../src/infrastructure/llm/chat-client.ts';
+
+const { llm } = loadConfig({
+  LLM_BASE_URL: 'https://provider.example/v1',
+  LLM_MODEL: 'fixture-model',
+  LLM_API_KEY: 'synthetic-key',
+});
+assert.ok(llm);
+
+const request = { messages: [{ role: 'user' as const, content: 'Synthetic ticket' }] };
+const choice = { finish_reason: 'stop', message: { content: 'READY' } };
+
+test('the chat client retries transient failures and logs safe metrics for each attempt', async (t) => {
+  const logs = t.mock.method(console, 'info', () => {});
+  const failures = [new HttpStatusError(429), Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })];
+  let attempts = 0;
+  const complete = createChatClient(llm, async (_, body) => {
+    assert.equal(JSON.parse(body).max_tokens, 768);
+    const error = failures[attempts++];
+    if (error) {
+      throw error;
+    }
+    return {
+      model: 'synthetic-key',
+      choices: [choice],
+      usage: { prompt_tokens: 17, completion_tokens: 9 },
+    };
+  });
+
+  assert.deepEqual(await complete(request), choice);
+  assert.equal(attempts, 3);
+  const metrics = logs.mock.calls.map(({ arguments: [line] }) => JSON.parse(line));
+  assert.deepEqual(metrics.map(({ failure }) => failure), [429, 'network', undefined]);
+  assert.equal(metrics[2].model, 'fixture-model');
+  assert.equal(metrics[2].input_tokens, 17);
+  assert.equal(metrics[2].output_tokens, 9);
+  assert.ok(metrics.every(({ latency_ms }) => latency_ms >= 0));
+  assert.ok(logs.mock.calls.every(({ arguments: [line] }) => !line.includes('synthetic-key')));
+});
+
+test('permanent HTTP and TLS failures are not retried', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  const failures = [
+    new HttpStatusError(400),
+    new HttpStatusError(401),
+    new HttpStatusError(403),
+    Object.assign(new Error('invalid certificate'), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' }),
+  ];
+
+  for (const failure of failures) {
+    let attempts = 0;
+    const complete = createChatClient(llm, async () => {
+      attempts += 1;
+      throw failure;
+    });
+    await assert.rejects(complete(request), { name: 'LLMUnavailableError' });
+    assert.equal(attempts, 1);
+  }
+});
+
+test('a provider returning 503 gets at most two retries', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  let attempts = 0;
+  const complete = createChatClient(llm, async () => {
+    attempts += 1;
+    throw new HttpStatusError(503);
+  });
+  await assert.rejects(complete(request), { name: 'LLMUnavailableError' });
+  assert.equal(attempts, 3);
+});
+
+test('a malformed completion fails its contract without a transport retry', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  let attempts = 0;
+  const complete = createChatClient(llm, async () => {
+    attempts += 1;
+    return { choices: [] };
+  });
+  await assert.rejects(complete(request), { name: 'LLMContractError', code: 'invalid_output' });
+  assert.equal(attempts, 1);
+});
+
+test('caller cancellation stops the retry loop', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  const controller = new AbortController();
+  let attempts = 0;
+  const complete = createChatClient(llm, async () => {
+    attempts += 1;
+    controller.abort();
+    throw new HttpStatusError(503);
+  });
+  await assert.rejects(complete(request, controller.signal), { name: 'AbortError' });
+  assert.equal(attempts, 1);
+});

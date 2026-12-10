@@ -7,8 +7,8 @@
     "node": "^24 || >=26"
   },
   "scripts": {
-    "start": "node src/server.ts",
-    "dev": "node --watch src/server.ts",
+    "start": "node --env-file-if-exists=.env src/server.ts",
+    "dev": "node --watch --env-file-if-exists=.env src/server.ts",
     "lint": "biome lint src test .dependency-cruiser.js",
     "lint:architecture": "depcruise --config .dependency-cruiser.js src",
     "typecheck": "tsc --noEmit",
@@ -16,7 +16,8 @@
     "check": "npm run lint && npm run lint:architecture && npm run typecheck && npm test"
   },
   "dependencies": {
-    "fastify": "^5.12.8"
+    "fastify": "^5.12.8",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",

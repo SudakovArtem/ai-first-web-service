@@ -1,19 +1,10 @@
 import type { NewTicket } from '../domain/ticket.ts';
-import { isTriageCategory, type TriageClassification, type TriageClassifierPort } from '../domain/triage-classifier.ts';
+import type { TriageClassification, TriageClassifierPort, TriageOptions } from '../domain/triage-classifier.ts';
 
-export async function classifyTicket(
+export function classifyTicket(
   { title, description }: NewTicket,
   classifier: TriageClassifierPort,
+  options?: TriageOptions,
 ): Promise<TriageClassification> {
-  const result = await classifier.classify({ untrustedTicket: { title, description } });
-
-  if (typeof result === 'object' && result !== null && Reflect.ownKeys(result).length === 1) {
-    const category: unknown = Object.getOwnPropertyDescriptor(result, 'category')?.value;
-
-    if (isTriageCategory(category)) {
-      return { category };
-    }
-  }
-
-  throw new Error('Invalid ticket classification');
+  return classifier.classify({ untrustedTicket: { title, description } }, options);
 }
