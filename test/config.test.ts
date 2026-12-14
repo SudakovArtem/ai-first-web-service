@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inspect } from 'node:util';
-import { loadConfig } from '../src/infrastructure/config.ts';
+import { embeddingModel, loadConfig } from '../src/infrastructure/config.ts';
+
+test('embeddings default to offline mode and reject unknown providers', () => {
+  assert.equal(embeddingModel({}), 'local');
+  assert.equal(embeddingModel({ RAG_EMBEDDING: 'bge-m3' }), 'bge-m3');
+  assert.throws(() => embeddingModel({ RAG_EMBEDDING: 'unknown' }), /RAG_EMBEDDING/);
+});
 
 test('invalid PORT is rejected without disclosing configuration values', () => {
   const secret = 'synthetic-llm-credential';

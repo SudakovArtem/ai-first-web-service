@@ -58,6 +58,14 @@ function loadLlmConfig(env: NodeJS.ProcessEnv, apiKey: Secret | undefined): LlmC
   };
 }
 
+export function embeddingModel(env: NodeJS.ProcessEnv = process.env) {
+  const model = env.RAG_EMBEDDING || 'local';
+  if (model !== 'local' && model !== 'bge-m3') {
+    throw new Error('RAG_EMBEDDING must be local or bge-m3');
+  }
+  return model;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const rawPort = env.PORT ?? '3000';
   const port = Number(rawPort);
