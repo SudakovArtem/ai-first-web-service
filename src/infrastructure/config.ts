@@ -25,18 +25,29 @@ export type LlmConfig = {
   timeoutMs: number;
 };
 
-function parseLlmEndpoint(value: string): URL {
+function isLoopback(url: URL) {
+  return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
+
+function parseProviderUrl(value: string, name: string): URL {
   const baseUrl = URL.parse(value);
   if (!baseUrl || baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash) {
-    throw new Error('LLM_BASE_URL requires an explicit URL without credentials, query or fragment');
+    throw new Error(`${name} requires an explicit URL without credentials, query or fragment`);
   }
 
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(baseUrl.hostname);
-  if (baseUrl.protocol !== 'https:' && !(baseUrl.protocol === 'http:' && loopback)) {
-    throw new Error('LLM_BASE_URL requires HTTPS or loopback HTTP');
+  if (baseUrl.protocol !== 'https:' && !(baseUrl.protocol === 'http:' && isLoopback(baseUrl))) {
+    throw new Error(`${name} requires HTTPS or loopback HTTP`);
   }
-  baseUrl.pathname = `${baseUrl.pathname.replace(/\/+$/, '')}/chat/completions`;
   return baseUrl;
+}
+
+export function localEmbeddingEndpoint(origin = 'http://127.0.0.1:11434') {
+  const url = parseProviderUrl(origin, 'Ollama');
+  if (!isLoopback(url)) {
+    throw new Error('Ollama embeddings require a loopback address');
+  }
+  url.pathname = '/api/embed';
+  return url.href;
 }
 
 function loadLlmConfig(env: NodeJS.ProcessEnv, apiKey: Secret | undefined): LlmConfig {
@@ -50,8 +61,10 @@ function loadLlmConfig(env: NodeJS.ProcessEnv, apiKey: Secret | undefined): LlmC
     throw new Error('LLM_TIMEOUT_SECONDS must be an integer between 1 and 120');
   }
 
+  const endpoint = parseProviderUrl(env.LLM_BASE_URL ?? '', 'LLM_BASE_URL');
+  endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, '')}/chat/completions`;
   return {
-    endpoint: parseLlmEndpoint(env.LLM_BASE_URL ?? ''),
+    endpoint,
     apiKey,
     model,
     timeoutMs: timeoutSeconds * 1000,

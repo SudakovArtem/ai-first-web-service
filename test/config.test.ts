@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inspect } from 'node:util';
-import { embeddingModel, loadConfig } from '../src/infrastructure/config.ts';
+import { embeddingModel, loadConfig, localEmbeddingEndpoint } from '../src/infrastructure/config.ts';
 
 test('embeddings default to offline mode and reject unknown providers', () => {
   assert.equal(embeddingModel({}), 'local');
   assert.equal(embeddingModel({ RAG_EMBEDDING: 'bge-m3' }), 'bge-m3');
   assert.throws(() => embeddingModel({ RAG_EMBEDDING: 'unknown' }), /RAG_EMBEDDING/);
+  assert.equal(localEmbeddingEndpoint(), 'http://127.0.0.1:11434/api/embed');
+  for (const origin of ['http://example.test', 'https://example.test', 'http://127.0.0.1@example.test', 'ftp://localhost']) {
+    assert.throws(() => localEmbeddingEndpoint(origin), /Ollama/);
+  }
 });
 
 test('invalid PORT is rejected without disclosing configuration values', () => {

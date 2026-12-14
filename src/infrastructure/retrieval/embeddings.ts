@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { EmbeddingPort } from '../../domain/retrieval.ts';
 import { LLMContractError, LLMUnavailableError } from '../../domain/triage-classifier.ts';
+import { localEmbeddingEndpoint } from '../config.ts';
 import { readProviderJson } from '../provider-json.ts';
 
 const concepts = [
@@ -38,9 +39,10 @@ export const ollamaEmbedding: EmbeddingPort = {
   dimensions: 1024,
   async embed(text, signal) {
     const deadline = AbortSignal.timeout(30000);
-    const response = await fetch('http://127.0.0.1:11434/api/embed', {
+    const response = await fetch(localEmbeddingEndpoint(), {
       method: 'POST',
       redirect: 'error',
+      credentials: 'omit',
       signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: this.model, input: text, truncate: false }),

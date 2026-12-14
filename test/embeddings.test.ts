@@ -7,6 +7,7 @@ test('Ollama receives the input without chat credentials and returns a single 10
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     assert.equal(url, 'http://127.0.0.1:11434/api/embed');
     assert.equal(init.redirect, 'error');
+    assert.equal(init.credentials, 'omit');
     assert.equal(new Headers(init.headers).has('authorization'), false);
     assert.deepEqual(JSON.parse(String(init.body)), { model: 'bge-m3', input: 'ERR_POOL_429', truncate: false });
     assert.ok(init.signal);
