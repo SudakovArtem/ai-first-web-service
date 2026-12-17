@@ -1,6 +1,7 @@
 import { PassThrough } from 'node:stream';
 import Fastify from 'fastify';
 import { classifyTicket } from './application/classify-ticket.ts';
+import type { RetrieverPort } from './domain/retrieval.ts';
 import { type NewTicket, TICKET_TEXT_PATTERN } from './domain/ticket.ts';
 import { LLMContractError, LLMUnavailableError, type TriageClassifierPort } from './domain/triage-classifier.ts';
 import { createTicketStore } from './infrastructure/ticket-store.ts';
@@ -22,7 +23,7 @@ const ticketIdSchema = {
   },
 };
 
-export function buildApp(ticketStore = createTicketStore(), classifier?: TriageClassifierPort) {
+export function buildApp(ticketStore = createTicketStore(), classifier?: TriageClassifierPort, retriever?: RetrieverPort) {
   const app = Fastify({
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
     bodyLimit: 32 * 1024,
@@ -79,6 +80,7 @@ export function buildApp(ticketStore = createTicketStore(), classifier?: TriageC
       void (async () => {
         try {
           const result = await classifyTicket(ticket, classifier, {
+            retriever,
             signal: controller.signal,
             onProgress: ({ event, ...data }) => write(event, data),
           });

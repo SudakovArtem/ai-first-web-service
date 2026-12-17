@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { LLMContractError, LLMUnavailableError } from '../../domain/triage-classifier.ts';
 import type { LlmConfig } from '../config.ts';
+import { readProviderJson } from '../provider-json.ts';
 
 const toolCallSchema = z.object({
   id: z.string().min(1).max(128),
@@ -43,8 +44,8 @@ export type CompleteChat = (
   signal?: AbortSignal,
 ) => Promise<z.infer<typeof completionSchema>['choices'][number]>;
 
-const maxResponseBytes = 128 * 1024;
-const maxTokens = 768;
+const toolTokenLimit = 1536;
+const classificationTokenLimit = 3072;
 const maxTransportRetries = 2;
 const transientNetworkErrors = new Set([
   'ABORT_ERR',
@@ -83,21 +84,7 @@ async function readJson(response: IncomingMessage): Promise<unknown> {
     throw new HttpStatusError(status);
   }
 
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of response) {
-    bytes += chunk.length;
-    if (bytes > maxResponseBytes) {
-      throw new LLMContractError('invalid_output');
-    }
-    chunks.push(chunk);
-  }
-
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    throw new LLMContractError('invalid_output');
-  }
+  return readProviderJson(response);
 }
 
 function requestJson(config: LlmConfig, body: string, signal?: AbortSignal): Promise<unknown> {
@@ -165,6 +152,7 @@ async function completeAttempt(config: LlmConfig, send: typeof requestJson, body
 
 export function createChatClient(config: LlmConfig, send = requestJson): CompleteChat {
   return async (payload, signal) => {
+    const maxTokens = payload.response_format ? classificationTokenLimit : toolTokenLimit;
     const body = JSON.stringify({ model: config.model, max_tokens: maxTokens, temperature: 0, ...payload });
     for (let attempt = 0; attempt <= maxTransportRetries; attempt += 1) {
       signal?.throwIfAborted();

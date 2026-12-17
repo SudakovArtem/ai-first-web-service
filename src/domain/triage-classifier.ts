@@ -1,9 +1,10 @@
+import type { GroundedAnswer, RetrievedChunk } from './retrieval.ts';
 import { type NewTicket, normalizeTicketText } from './ticket.ts';
 
 export const triageCategories = ['frontend', 'backend', 'needs-investigation'] as const;
 export const triageSeverities = ['low', 'medium', 'high', 'critical'] as const;
 
-export type TriageClassification = {
+export type TriageClassification = GroundedAnswer & {
   reasoning: string;
   severity: (typeof triageSeverities)[number];
   category: (typeof triageCategories)[number];
@@ -34,7 +35,10 @@ export type TriageOptions = {
 };
 
 export interface TriageClassifierPort {
-  classify(input: { untrustedTicket: Readonly<NewTicket> }, options?: TriageOptions): Promise<TriageClassification>;
+  classify(input: {
+    untrustedTicket: Readonly<NewTicket>;
+    chunks: readonly RetrievedChunk[];
+  }, options?: TriageOptions): Promise<TriageClassification>;
 }
 
 export class LLMContractError extends Error {

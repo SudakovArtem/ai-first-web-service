@@ -13,12 +13,27 @@ assert.ok(llm);
 const request = { messages: [{ role: 'user' as const, content: 'Synthetic ticket' }] };
 const choice = { finish_reason: 'stop', message: { content: 'READY' } };
 
+test('only the final structured response gets the larger output budget', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  const budgets: number[] = [];
+  const complete = createChatClient(llm, async (_, body) => {
+    budgets.push(JSON.parse(body).max_tokens);
+    return { choices: [choice] };
+  });
+  await complete({ ...request, tools: [] });
+  await complete({
+    ...request,
+    response_format: { type: 'json_schema', json_schema: { name: 'ticket_triage', strict: true, schema: {} } },
+  });
+  assert.deepEqual(budgets, [1536, 3072]);
+});
+
 test('the chat client retries transient failures and logs safe metrics for each attempt', async (t) => {
   const logs = t.mock.method(console, 'info', () => {});
   const failures = [new HttpStatusError(429), Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })];
   let attempts = 0;
   const complete = createChatClient(llm, async (_, body) => {
-    assert.equal(JSON.parse(body).max_tokens, 768);
+    assert.equal(JSON.parse(body).max_tokens, 1536);
     const error = failures[attempts++];
     if (error) {
       throw error;
