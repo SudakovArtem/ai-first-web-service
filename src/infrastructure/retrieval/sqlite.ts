@@ -77,6 +77,21 @@ export class SqliteHybridRetriever implements RetrieverPort {
     this.#db.close();
   }
 
+  readChunk({ tenant_id, service_name }: SearchFilters, chunkId: string) {
+    const row = this.#db.prepare(`
+      SELECT doc_id, content FROM chunks
+      WHERE tenant_id = ? AND service_name = ? AND chunk_id = ?
+    `).get(tenant_id, service_name, chunkId);
+    return row && { chunk_id: chunkId, doc_id: String(row.doc_id), content: String(row.content) };
+  }
+
+  stats({ tenant_id, service_name }: SearchFilters) {
+    return this.#db.prepare(`
+      SELECT count(DISTINCT doc_id) AS documents, count(*) AS chunks FROM chunks
+      WHERE tenant_id = ? AND service_name = ?
+    `).get(tenant_id, service_name);
+  }
+
   async #prepareChanges(service: string, documents: ReadonlyMap<string, string>, previous: Record<string, SQLOutputValue>[]) {
     const { model, dimensions } = this.#embeddings;
     const stale = new Map(previous.map((row) => [String(row.doc_id), row]));
