@@ -13,6 +13,7 @@ import {
   triageSeverities,
 } from '../../domain/triage-classifier.ts';
 import type { ChatMessage, CompleteChat, ToolCall } from './chat-client.ts';
+import { groundedAnswerSchema, untrustedData } from './grounding.ts';
 import { boundToolCall, componentGuidanceToolName, executeTool, triageTools } from './triage-tools.ts';
 
 function triageText(maxLength: number) {
@@ -26,12 +27,7 @@ const classificationSchema = z.strictObject({
   summary: triageText(240),
   suggested_actions: z.array(triageText(160)).min(1).max(4),
   confidence: z.number().min(0).max(1),
-  answer: z.string().max(600),
-  citations: z.array(z.strictObject({
-    chunk_id: z.string().min(1).max(300),
-    quote: z.string().min(1).max(300),
-  })).max(3),
-  insufficient_evidence: z.boolean(),
+  ...groundedAnswerSchema.shape,
 });
 
 const schema = z.toJSONSchema(classificationSchema, { target: 'draft-7' });
@@ -52,10 +48,6 @@ const systemPrompt = [
   'If no chunk supports an answer, set insufficient_evidence to true, answer to "" and citations to [].',
   'Otherwise set insufficient_evidence to false. Respond in the language of the ticket.',
 ].join(' ');
-
-function untrustedData(value: unknown) {
-  return JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
-}
 
 const maxToolRounds = 3;
 const maxCallsPerRound = 4;

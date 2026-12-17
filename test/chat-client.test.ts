@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadConfig } from '../src/infrastructure/config.ts';
-import { createChatClient, HttpStatusError } from '../src/infrastructure/llm/chat-client.ts';
+import { createChatClient, createMeteredChatClient, HttpStatusError } from '../src/infrastructure/llm/chat-client.ts';
 
 const { llm } = loadConfig({
   LLM_BASE_URL: 'https://provider.example/v1',
@@ -109,4 +109,17 @@ test('caller cancellation stops the retry loop', async (t) => {
   });
   await assert.rejects(complete(request, controller.signal), { name: 'AbortError' });
   assert.equal(attempts, 1);
+});
+
+test('agent generation cannot exceed the remaining budget or the provider request limit', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  const budgets: number[] = [];
+  const complete = createMeteredChatClient(llm, async (_, body) => {
+    budgets.push(JSON.parse(body).max_tokens);
+    return { choices: [choice], usage: { prompt_tokens: 40, completion_tokens: 20 } };
+  });
+  const result = await complete(request, undefined, 12000);
+  assert.deepEqual(result.usage, { prompt_tokens: 40, completion_tokens: 20 });
+  await complete(request, undefined, 100);
+  assert.deepEqual(budgets, [1536, 100]);
 });

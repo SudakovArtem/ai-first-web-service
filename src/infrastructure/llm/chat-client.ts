@@ -35,7 +35,9 @@ export type ChatMessage =
 
 type ChatRequest = {
   messages: ChatMessage[];
-  tools?: { type: 'function'; function: { name: string; description: string; parameters: object; strict: true } }[];
+  tools?: { type: 'function'; function: { name: string; description: string; parameters: object; strict?: boolean } }[];
+  tool_choice?: 'required';
+  parallel_tool_calls?: false;
   response_format?: { type: 'json_schema'; json_schema: { name: string; strict: true; schema: object } };
 };
 
@@ -135,7 +137,7 @@ async function completeAttempt(config: LlmConfig, send: typeof requestJson, body
       throw new LLMContractError('invalid_output');
     }
     usage = response.data.usage;
-    return response.data.choices[0];
+    return { choice: response.data.choices[0], usage };
   } catch (error) {
     failure = failureLabel(error, signal);
     throw error;
@@ -150,10 +152,10 @@ async function completeAttempt(config: LlmConfig, send: typeof requestJson, body
   }
 }
 
-export function createChatClient(config: LlmConfig, send = requestJson): CompleteChat {
-  return async (payload, signal) => {
-    const maxTokens = payload.response_format ? classificationTokenLimit : toolTokenLimit;
-    const body = JSON.stringify({ model: config.model, max_tokens: maxTokens, temperature: 0, ...payload });
+export function createMeteredChatClient(config: LlmConfig, send = requestJson) {
+  return async (payload: ChatRequest, signal?: AbortSignal, remainingTokens = Infinity) => {
+    const limit = payload.response_format ? classificationTokenLimit : toolTokenLimit;
+    const body = JSON.stringify({ model: config.model, max_tokens: Math.min(limit, remainingTokens), temperature: 0, ...payload });
     for (let attempt = 0; attempt <= maxTransportRetries; attempt += 1) {
       signal?.throwIfAborted();
       try {
@@ -171,4 +173,9 @@ export function createChatClient(config: LlmConfig, send = requestJson): Complet
     }
     throw new LLMUnavailableError();
   };
+}
+
+export function createChatClient(config: LlmConfig, send = requestJson): CompleteChat {
+  const complete = createMeteredChatClient(config, send);
+  return async (payload, signal) => (await complete(payload, signal)).choice;
 }
