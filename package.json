@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.ts",
     "search": "node src/search.ts",
+    "agent": "node --env-file-if-exists=.env src/agent.ts",
     "dev": "node --watch --env-file-if-exists=.env src/server.ts",
     "lint": "biome lint src test .dependency-cruiser.js",
     "lint:architecture": "depcruise --config .dependency-cruiser.js src",
@@ -17,6 +18,7 @@
     "check": "npm run lint && npm run lint:architecture && npm run typecheck && npm test"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "fastify": "^5.12.8",
     "zod": "4.6.7"
   },

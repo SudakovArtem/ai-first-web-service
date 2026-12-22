@@ -47,7 +47,7 @@ function httpRoutes(text: string) {
 
 export function isGrounded(
   { answer, citations, insufficient_evidence }: GroundedAnswer,
-  chunks: readonly RetrievedChunk[],
+  chunks: readonly Pick<RetrievedChunk, 'chunk_id' | 'content'>[],
 ): boolean {
   if (insufficient_evidence) {
     return answer === '' && citations.length === 0;
