@@ -127,3 +127,13 @@ test('a tool that ignores cancellation cannot hold the runner past its deadline'
   assert.equal(result.stepCount, 1);
   assert.equal(result.totalTokens, 10);
 });
+
+test('alternating normalized calls stop before dispatching A a second time', async () => {
+  const { runner, calls } = scenario(async ({ stepCount }) => call(search, stepCount % 2
+    ? { query: 'session' }
+    : { query: stepCount ? 'connection pool' : ' connection   pool ' }));
+  const result = await runner.run('incident', { maxSteps: 4 });
+  assert.equal(result.stopReason, 'loop_detected');
+  assert.equal(result.stepCount, 3);
+  assert.deepEqual(calls, [search, search]);
+});

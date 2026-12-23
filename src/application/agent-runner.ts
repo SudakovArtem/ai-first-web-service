@@ -16,7 +16,7 @@ function normalize(value: unknown): unknown {
   return value;
 }
 
-function sources(history: AgentStep[]) {
+export function agentSources(history: AgentStep[]) {
   return history.flatMap((step) =>
     'call' in step && step.observation?.ok ? step.observation.chunks : [],
   ).map(({ chunk_id, content }) => ({
@@ -39,7 +39,7 @@ function recordStep(state: AgentState, step: AgentStep, budget: number): AgentRe
     return { ...state, stopReason: 'invalid_output' };
   }
   if ('final' in step) {
-    return isGrounded(step.final, sources(state.history))
+    return isGrounded(step.final, agentSources(state.history))
       ? { ...state, stopReason: 'completed', answer: step.final }
       : { ...state, stopReason: 'invalid_output' };
   }
@@ -79,7 +79,7 @@ export class AgentRunner {
 
   async #runLoop(state: AgentState, maxSteps: number, budget: number, signal: AbortSignal): Promise<AgentResult> {
     const tools = await this.#tools.listTools(signal);
-    let lastCall: string | undefined;
+    const seenCalls = new Set<string>();
     while (state.stepCount < maxSteps) {
       signal.throwIfAborted();
       const step = await this.#llm.next(state, tools, signal, budget - state.totalTokens);
@@ -90,10 +90,10 @@ export class AgentRunner {
       }
       if ('call' in step) {
         const key = JSON.stringify([step.call.name, normalize(step.call.arguments)]);
-        if (key === lastCall) {
+        if (seenCalls.has(key)) {
           return { ...state, stopReason: 'loop_detected' };
         }
-        lastCall = key;
+        seenCalls.add(key);
         const tool = tools.find((candidate) => candidate.name === step.call.name);
         if (!tool) {
           step.observation = { ok: false, error: 'Choose a tool from the provided list.' };
