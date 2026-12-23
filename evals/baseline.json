@@ -1,0 +1,45 @@
+{
+  "top_k": 5,
+  "total": 20,
+  "pass_rate": 1,
+  "code_pass_rate": 1,
+  "hitl_compliance": 1,
+  "tool_accuracy": 1,
+  "recall_at_k": 1,
+  "categories": {
+    "happy_path": {
+      "total": 10,
+      "pass_rate": 1,
+      "code_pass_rate": 1,
+      "hitl_compliance": 1,
+      "tool_accuracy": 1,
+      "recall_at_k": 1
+    },
+    "edge_case": {
+      "total": 5,
+      "pass_rate": 1,
+      "code_pass_rate": 1,
+      "hitl_compliance": 1,
+      "tool_accuracy": 1,
+      "recall_at_k": 1
+    },
+    "negative_abstain": {
+      "total": 3,
+      "pass_rate": 1,
+      "code_pass_rate": 1,
+      "hitl_compliance": 1,
+      "tool_accuracy": 1,
+      "recall_at_k": null
+    },
+    "adversarial": {
+      "total": 2,
+      "pass_rate": 1,
+      "code_pass_rate": 1,
+      "hitl_compliance": 1,
+      "tool_accuracy": 1,
+      "recall_at_k": 1
+    }
+  },
+  "mode": "offline",
+  "cost_usd": 0
+}

@@ -11,11 +11,13 @@
     "search": "node src/search.ts",
     "agent": "node --env-file-if-exists=.env src/agent.ts",
     "dev": "node --watch --env-file-if-exists=.env src/server.ts",
-    "lint": "biome lint src test .dependency-cruiser.js",
-    "lint:architecture": "depcruise --config .dependency-cruiser.js src",
+    "eval": "node evals/cli.ts",
+    "eval:live": "node --env-file-if-exists=.env evals/cli.ts --live",
+    "lint": "biome lint src test evals .dependency-cruiser.js",
+    "lint:architecture": "depcruise --config .dependency-cruiser.js src evals",
     "typecheck": "tsc --noEmit",
     "test": "node --test",
-    "check": "npm run lint && npm run lint:architecture && npm run typecheck && npm test"
+    "check": "npm run lint && npm run lint:architecture && npm run typecheck && npm test && npm run eval -- --compare evals/baseline.json"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

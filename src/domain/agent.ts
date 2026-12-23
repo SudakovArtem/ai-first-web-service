@@ -37,8 +37,10 @@ export type AgentState = {
   totalTokens: number;
 };
 
-export interface LLMPort {
-  next(state: Readonly<AgentState>, tools: readonly ToolSpec[], signal: AbortSignal, remainingTokens: number): Promise<AgentStep>;
+type AgentRequest = [state: Readonly<AgentState>, tools: readonly ToolSpec[], signal: AbortSignal, remainingTokens: number];
+
+export interface LLMPort<Request extends unknown[] = AgentRequest, Response = AgentStep> {
+  next(...args: Request): Promise<Response>;
 }
 
 export type StopReason = 'completed' | 'max_steps_reached' | 'budget_exceeded' |
