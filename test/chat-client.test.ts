@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
+import { providerError } from '../src/infrastructure/llm/provider-error.ts';
 import { loadConfig } from '../src/infrastructure/config.ts';
 import { createChatClient, createMeteredChatClient, HttpStatusError } from '../src/infrastructure/llm/chat-client.ts';
 
@@ -122,4 +124,72 @@ test('agent generation cannot exceed the remaining budget or the provider reques
   assert.deepEqual(result.usage, { prompt_tokens: 40, completion_tokens: 20 });
   await complete(request, undefined, 100);
   assert.deepEqual(budgets, [1536, 100]);
+});
+
+function errorResponse(error: object, headers = {}) {
+  return Object.assign(Readable.from([Buffer.from(JSON.stringify({ error }))]), { headers });
+}
+
+test('Groq daily limit does not retry and logs only safe diagnostics', async (t) => {
+  const logs = t.mock.method(console, 'info', () => {});
+  const error = await providerError(429, errorResponse({
+    code: 'rate_limit_exceeded', message: 'requests per day for private-account',
+  }, { 'retry-after': '864', 'x-ratelimit-remaining-requests': '0' }));
+  assert.equal(error.reason, 'requests_per_day');
+  assert.equal(error.retryAfter, 864);
+  const complete = createChatClient(llm, async () => { throw error; });
+  await assert.rejects(complete(request), { status: 429 });
+  assert.equal(logs.mock.calls.length, 1);
+  const line = logs.mock.calls[0].arguments[0];
+  assert.equal(JSON.parse(line).retry_after_seconds, 864);
+  assert.doesNotMatch(line, /private-account/);
+});
+
+test('Retry-After delays a transient retry and daily quotas never use the short retry path', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  let attempts = 0;
+  const complete = createChatClient(llm, async () => {
+    attempts++;
+    if (attempts === 1) throw await providerError(429, errorResponse({ message: 'tokens per minute' }, { 'retry-after': '1' }));
+    return { choices: [choice] };
+  });
+  const start = performance.now();
+  await complete(request);
+  assert.equal(attempts, 2);
+  assert.ok(performance.now() - start >= 950);
+  for (const error of [new HttpStatusError(429, 'tokens_per_day', 1), new HttpStatusError(429, 'tokens_per_minute', 45)]) {
+    const blocked = createChatClient(llm, async () => { attempts++; throw error; });
+    await assert.rejects(blocked(request), { status: 429 });
+  }
+  assert.equal(attempts, 4);
+});
+
+test('tool errors expose a category without retaining generated text', async () => {
+  const rejected = await providerError(400, errorResponse({
+    code: 'tool_use_failed', message: 'private-input', failed_generation: '<function=final_answer>private-output',
+  }));
+  assert.equal(rejected.reason, 'invalid_final_call');
+  const unknown = await providerError(400, errorResponse({
+    code: 'tool_use_failed', failed_generation: { name: 'answer', arguments: { answer: 'private-output' } },
+  }));
+  assert.equal(unknown.reason, 'invalid_final_call');
+  assert.doesNotMatch(JSON.stringify(unknown), /private/);
+  assert.doesNotMatch(JSON.stringify(rejected), /private/);
+  assert.equal((await providerError(400, errorResponse({ message: 'invalid model' }))).reason, 'bad_request');
+  assert.equal((await providerError(400, errorResponse({ message: 'model did not call a tool' }))).reason, 'tool_required');
+  assert.equal((await providerError(400, errorResponse({ code: 'tool_use_failed' }))).reason, 'tool_use_failed');
+});
+
+test('the request ceiling applies before each HTTP attempt including retries', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  let attempts = 0;
+  let sent = 0;
+  const complete = createMeteredChatClient(llm, async () => {
+    sent++;
+    throw new HttpStatusError(503);
+  }, () => {
+    if (++attempts > 1) throw new Error('Request limit reached');
+  });
+  await assert.rejects(complete(request), /Request limit reached/);
+  assert.equal(sent, 1);
 });
