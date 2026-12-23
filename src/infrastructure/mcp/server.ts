@@ -33,7 +33,7 @@ async function execute(name: string, args: unknown, signal: AbortSignal) {
       text: parsed.data.query, top_k: parsed.data.limit, filters: knowledgeScope,
     }, signal);
     if (!chunks.length) {
-      return failure('No matching incidents. Retry search_incidents with another error code or symptom.');
+      return failure('No matching incidents. Try one alternative search_incidents query at most, then report insufficient evidence.');
     }
     return reply({ ok: true, chunks: chunks.map(({ content, ...meta }) => ({
       ...meta, content: compact(content, 180),
