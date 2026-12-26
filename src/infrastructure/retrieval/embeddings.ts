@@ -10,14 +10,14 @@ const concepts = [
   /^(сохран|запис|save)/,
   /^(перезагруз|обновлен|reload|refresh)/,
   /^(стар|устар|прежн|stale|old)/,
-  /^(подключен|соединен|connection)/,
+  /^(подключен|соединен|коннект|connection)/,
   /^(исчерп|законч|exhaust)/,
   /^(сесси|session)/,
   /^(истек|истеч|expired)/,
 ];
 
 export const localEmbedding: EmbeddingPort = {
-  model: 'triage-random-indexing-v1',
+  model: 'triage-random-indexing-v2',
   dimensions: 256,
   async embed(text) {
     const words = text.toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) ?? [];

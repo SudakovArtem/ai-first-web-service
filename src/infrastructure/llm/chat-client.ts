@@ -5,6 +5,9 @@ import { z } from 'zod';
 import { LLMContractError, LLMUnavailableError } from '../../domain/triage-classifier.ts';
 import type { LlmConfig } from '../config.ts';
 import { readProviderJson } from '../provider-json.ts';
+import { HttpStatusError, providerError } from './provider-error.ts';
+
+export { HttpStatusError };
 
 const toolCallSchema = z.object({
   id: z.string().min(1).max(128),
@@ -61,15 +64,6 @@ const transientNetworkErrors = new Set([
   'ETIMEDOUT',
 ]);
 
-export class HttpStatusError extends Error {
-  readonly status: number;
-
-  constructor(status: number) {
-    super(`Provider HTTP ${status}`);
-    this.status = status;
-  }
-}
-
 function canRetry(error: unknown): boolean {
   if (error instanceof HttpStatusError) {
     return error.status === 429 || (error.status >= 500 && error.status < 600);
@@ -82,8 +76,7 @@ function canRetry(error: unknown): boolean {
 async function readJson(response: IncomingMessage): Promise<unknown> {
   const status = response.statusCode ?? 0;
   if (status < 200 || status >= 300) {
-    response.destroy();
-    throw new HttpStatusError(status);
+    throw await providerError(status, response);
   }
 
   return readProviderJson(response);
@@ -117,20 +110,20 @@ function requestJson(config: LlmConfig, body: string, signal?: AbortSignal): Pro
   });
 }
 
-function failureLabel(error: unknown, signal?: AbortSignal) {
+function failureDetails(error: unknown, signal?: AbortSignal) {
   if (signal?.aborted) {
-    return 'cancelled';
+    return { failure: 'cancelled' };
   }
   if (error instanceof HttpStatusError) {
-    return error.status;
+    return { failure: error.status, reason: error.reason, retry_after_seconds: error.retryAfter };
   }
-  return error instanceof LLMContractError ? 'contract' : 'network';
+  return { failure: error instanceof LLMContractError ? 'contract' : 'network' };
 }
 
 async function completeAttempt(config: LlmConfig, send: typeof requestJson, body: string, signal?: AbortSignal) {
   const start = performance.now();
   let usage: z.infer<typeof completionSchema>['usage'];
-  let failure: ReturnType<typeof failureLabel> | undefined;
+  let details: ReturnType<typeof failureDetails> | undefined;
   try {
     const response = completionSchema.safeParse(await send(config, body, signal));
     if (!response.success) {
@@ -139,7 +132,7 @@ async function completeAttempt(config: LlmConfig, send: typeof requestJson, body
     usage = response.data.usage;
     return { choice: response.data.choices[0], usage };
   } catch (error) {
-    failure = failureLabel(error, signal);
+    details = failureDetails(error, signal);
     throw error;
   } finally {
     console.info(JSON.stringify({
@@ -147,31 +140,36 @@ async function completeAttempt(config: LlmConfig, send: typeof requestJson, body
       latency_ms: Math.round(performance.now() - start),
       input_tokens: usage?.prompt_tokens ?? null,
       output_tokens: usage?.completion_tokens ?? null,
-      failure,
+      ...details,
     }));
   }
 }
 
-export function createMeteredChatClient(config: LlmConfig, send = requestJson) {
+function retryDelay(error: unknown, attempt: number, timeoutMs: number) {
+  if (error instanceof LLMContractError) throw error;
+  const failure = error instanceof HttpStatusError ? error : new LLMUnavailableError();
+  if (!canRetry(error) || attempt === maxTransportRetries) throw failure;
+  const backoff = 250 * 2 ** attempt;
+  if (!(error instanceof HttpStatusError)) return backoff;
+  const wait = (error.retryAfter ?? 0) * 1000;
+  if (error.dailyLimit || wait >= timeoutMs) throw error;
+  return Math.max(backoff, wait);
+}
+
+export function createMeteredChatClient(config: LlmConfig, send = requestJson, beforeAttempt?: () => void) {
   return async (payload: ChatRequest, signal?: AbortSignal, remainingTokens = Infinity) => {
     const limit = payload.response_format ? classificationTokenLimit : toolTokenLimit;
     const body = JSON.stringify({ model: config.model, max_tokens: Math.min(limit, remainingTokens), temperature: 0, ...payload });
-    for (let attempt = 0; attempt <= maxTransportRetries; attempt += 1) {
+    for (let attempt = 0; ; attempt += 1) {
       signal?.throwIfAborted();
+      beforeAttempt?.();
       try {
         return await completeAttempt(config, send, body, signal);
       } catch (error) {
         signal?.throwIfAborted();
-        if (error instanceof LLMContractError) {
-          throw error;
-        }
-        if (!canRetry(error) || attempt === maxTransportRetries) {
-          break;
-        }
+        await delay(retryDelay(error, attempt, config.timeoutMs), undefined, { signal });
       }
-      await delay(250 * 2 ** attempt, undefined, { signal });
     }
-    throw new LLMUnavailableError();
   };
 }
 
