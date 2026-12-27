@@ -64,9 +64,10 @@ type ErrorResponse = AsyncIterable<Uint8Array> & {
 };
 
 export async function providerError(status: number, response: ErrorResponse) {
+  const retryAfter = seconds(response.headers['retry-after']);
   if (status !== 400 && status !== 429) {
     response.destroy();
-    return new HttpStatusError(status);
+    return new HttpStatusError(status, undefined, retryAfter);
   }
   let body: unknown;
   try {
@@ -78,5 +79,5 @@ export async function providerError(status: number, response: ErrorResponse) {
   if (status === 400) return new HttpStatusError(status, badRequest(details));
   const remaining = response.headers['x-ratelimit-remaining-requests'];
   const reason = rateLimit(details.message ?? '', remaining);
-  return new HttpStatusError(status, reason, seconds(response.headers['retry-after']));
+  return new HttpStatusError(status, reason, retryAfter);
 }
