@@ -1,10 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import Fastify from 'fastify';
-import { classifyTicket } from './application/classify-ticket.ts';
+import { classifyTicket, knowledgeScope } from './application/classify-ticket.ts';
 import type { RetrieverPort } from './domain/retrieval.ts';
 import { type NewTicket, TICKET_TEXT_PATTERN } from './domain/ticket.ts';
 import { LLMContractError, LLMUnavailableError, type TriageClassifierPort } from './domain/triage-classifier.ts';
 import { createTicketStore } from './infrastructure/ticket-store.ts';
+import { guardInput, guardOutput, GuardrailError } from './infrastructure/guardrails.ts';
+import { BudgetExceededError } from './infrastructure/llm/cost-control.ts';
+import { currentScope, Telemetry, tracedRetriever } from './infrastructure/telemetry.ts';
 
 const newTicketSchema = {
   type: 'object',
@@ -23,15 +27,23 @@ const ticketIdSchema = {
   },
 };
 
-export function buildApp(ticketStore = createTicketStore(), classifier?: TriageClassifierPort, retriever?: RetrieverPort) {
+export function buildApp(
+  ticketStore = createTicketStore(), classifier?: TriageClassifierPort, retriever?: RetrieverPort, telemetry = new Telemetry(),
+) {
   const app = Fastify({
+    genReqId: () => randomUUID(),
+    requestIdHeader: false,
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
     bodyLimit: 32 * 1024,
   });
 
   app.removeContentTypeParser('text/plain');
+  app.addHook('onRequest', async (request, reply) => {
+    reply.header('X-Trace-Id', request.id);
+  });
 
   app.get('/health', () => ({ status: 'ok' }));
+  app.get('/metrics', () => telemetry.metrics());
 
   app.get('/tickets', () => ({ tickets: ticketStore.list() }));
 
@@ -58,7 +70,7 @@ export function buildApp(ticketStore = createTicketStore(), classifier?: TriageC
   app.post<{ Params: { id: string } }>(
     '/tickets/:id/triage',
     { schema: { params: ticketIdSchema } },
-    async ({ params }, reply) => {
+    async ({ params, id }, reply) => {
       const ticket = ticketStore.get(params.id);
       if (!ticket) {
         return reply.code(404).send({ error: 'Ticket not found' });
@@ -77,22 +89,25 @@ export function buildApp(ticketStore = createTicketStore(), classifier?: TriageC
       };
 
       write('started', {});
-      void (async () => {
-        try {
-          const result = await classifyTicket(ticket, classifier, {
-            retriever,
-            signal: controller.signal,
-            onProgress: ({ event, ...data }) => write(event, data),
-          });
-          write('done', result);
-        } catch (error) {
-          const code = error instanceof LLMContractError ? error.code
-            : error instanceof LLMUnavailableError ? 'provider_unavailable' : 'triage_failed';
-          write('error', { code });
-        } finally {
-          stream.end();
-        }
-      })();
+      void telemetry.run('rag.answer', {
+        traceId: id, tenantId: knowledgeScope.tenant_id, input: `${ticket.title}\n${ticket.description}`,
+      }, async () => {
+        const keys = currentScope()?.apiKeys;
+        const safe = { title: guardInput(ticket.title, keys), description: guardInput(ticket.description, keys) };
+        const result = await classifyTicket(safe, classifier, {
+          retriever: retriever && tracedRetriever(retriever),
+          signal: controller.signal,
+          onProgress: ({ event, ...data }) => write(event, data),
+        });
+        guardOutput(result, undefined, keys);
+        write('done', result);
+      }).catch((error) => {
+        const code = error instanceof LLMContractError ? error.code
+          : error instanceof GuardrailError ? 'guardrail_blocked'
+          : error instanceof BudgetExceededError ? 'budget_exceeded'
+          : error instanceof LLMUnavailableError ? 'provider_unavailable' : 'triage_failed';
+        write('error', error instanceof LLMUnavailableError ? { code, status: 'degraded' } : { code });
+      }).finally(() => stream.end());
 
       return reply.type('text/event-stream; charset=utf-8').header('Cache-Control', 'no-store').send(stream);
     },

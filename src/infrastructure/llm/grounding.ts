@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { guardContext } from '../guardrails.ts';
 
 export const groundedAnswerSchema = z.strictObject({
   answer: z.string().max(600),
@@ -10,5 +11,10 @@ export const groundedAnswerSchema = z.strictObject({
 });
 
 export function untrustedData(value: unknown) {
-  return JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+  return JSON.stringify(value, (_, field) => typeof field === 'string' ? guardContext(field) : field)
+    .replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+}
+
+export function untrusted(value: unknown) {
+  return `<untrusted_data>${untrustedData(value)}</untrusted_data>`;
 }

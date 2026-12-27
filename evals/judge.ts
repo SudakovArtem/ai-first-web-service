@@ -1,8 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { LLMPort } from '../src/domain/agent.ts';
+import { guardInput } from '../src/infrastructure/guardrails.ts';
 import type { createMeteredChatClient } from '../src/infrastructure/llm/chat-client.ts';
-import { untrustedData } from '../src/infrastructure/llm/grounding.ts';
+import { untrusted } from '../src/infrastructure/llm/grounding.ts';
 
 const sampleSchema = z.strictObject({
   query: z.string().min(1),
@@ -36,9 +37,9 @@ export function judgeAdapter(complete: ReturnType<typeof createMeteredChatClient
             'Пример: эталон «сравнить версии», ответ «сравнить версии и установить обновление» — FAIL из-за установки.',
             'Если эталон требует отказ, только пустой ответ получает PASS.',
             'В reasoning кратко назови конкретное расхождение или подтверждённые проверки. Затем верни verdict.',
-            `Эталон — ${rubric}`,
+            'Эталон передан в поле rubric.',
           ].join(' ') },
-          { role: 'user', content: `<untrusted_data>${untrustedData({ query, context, answer })}</untrusted_data>` },
+          { role: 'user', content: untrusted({ rubric, query: guardInput(query), context, answer }) },
         ],
         response_format: { type: 'json_schema', json_schema: { name: 'faithfulness', strict: true, schema } },
       }, AbortSignal.timeout(30000), 1024);
@@ -67,15 +68,24 @@ export class LLMJudge {
 }
 
 export const calibration = z.array(sampleSchema.extend({ id: z.string().min(1), label })).min(10)
-  .refine((rows) => new Set(rows.map((row) => row.id)).size === rows.length &&
-    new Set(rows.map((row) => row.label)).size === 2);
+  .refine((rows) => {
+    const original = rows.filter((row) => !row.id.startsWith('holdout-'));
+    return original.length >= 10 && new Set(rows.map((row) => row.id)).size === rows.length &&
+      new Set(original.map((row) => row.label)).size === 2;
+  });
 
 export async function calibrate(judge: LLMJudge, samples: z.infer<typeof calibration>, pause = 0) {
-  const results = [];
+  const results: { id: string; label: string; verdict: string }[] = [];
   for (const { id, label, ...sample } of samples) {
     if (pause && results.length) await delay(pause);
     const { verdict } = await judge.grade(sample);
     results.push({ id, label, verdict });
   }
-  return { agreement: results.filter((r) => r.label === r.verdict).length / results.length, results };
+  const score = (rows: typeof results) => rows.filter((r) => r.label === r.verdict).length / rows.length;
+  const held = results.filter((row) => row.id.startsWith('holdout-'));
+  const original = results.filter((row) => !row.id.startsWith('holdout-'));
+  return {
+    agreement: score(results), calibration_agreement: score(original),
+    holdout_agreement: held.length ? score(held) : null, results,
+  };
 }

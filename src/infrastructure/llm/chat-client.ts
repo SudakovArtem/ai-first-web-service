@@ -1,9 +1,12 @@
 import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { LLMContractError, LLMUnavailableError } from '../../domain/triage-classifier.ts';
-import type { LlmConfig } from '../config.ts';
+import { type ApiKeys, type LlmConfig, type LlmProvider, providerKeys } from '../config.ts';
+import { GuardrailError, guardContext, guardOutput, redact } from '../guardrails.ts';
+import { type Attributes, currentScope, span } from '../telemetry.ts';
+import { CostWindow, ExactCache, type TokenUsage } from './cost-control.ts';
+import { type Circuit, ResilientLLMAdapter } from './resilience.ts';
 import { readProviderJson } from '../provider-json.ts';
 import { HttpStatusError, providerError } from './provider-error.ts';
 
@@ -27,6 +30,7 @@ const completionSchema = z.object({
   usage: z.object({
     prompt_tokens: z.number().int().nonnegative(),
     completion_tokens: z.number().int().nonnegative(),
+    prompt_tokens_details: z.object({ cached_tokens: z.number().int().nonnegative().optional() }).nullish(),
   }).nullish(),
 });
 
@@ -38,6 +42,7 @@ export type ChatMessage =
 
 type ChatRequest = {
   messages: ChatMessage[];
+  temperature?: number;
   tools?: { type: 'function'; function: { name: string; description: string; parameters: object; strict?: boolean } }[];
   tool_choice?: 'required';
   parallel_tool_calls?: false;
@@ -51,27 +56,6 @@ export type CompleteChat = (
 
 const toolTokenLimit = 1536;
 const classificationTokenLimit = 3072;
-const maxTransportRetries = 2;
-const transientNetworkErrors = new Set([
-  'ABORT_ERR',
-  'EAI_AGAIN',
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'EHOSTUNREACH',
-  'ENETDOWN',
-  'ENETUNREACH',
-  'EPIPE',
-  'ETIMEDOUT',
-]);
-
-function canRetry(error: unknown): boolean {
-  if (error instanceof HttpStatusError) {
-    return error.status === 429 || (error.status >= 500 && error.status < 600);
-  }
-
-  return error instanceof Error && 'code' in error &&
-    typeof error.code === 'string' && transientNetworkErrors.has(error.code);
-}
 
 async function readJson(response: IncomingMessage): Promise<unknown> {
   const status = response.statusCode ?? 0;
@@ -86,11 +70,10 @@ function requestJson(config: LlmConfig, body: string, signal?: AbortSignal): Pro
   return new Promise((resolve, reject) => {
     const secure = config.endpoint.protocol === 'https:';
     const request = secure ? httpsRequest : httpRequest;
-    const deadline = AbortSignal.timeout(config.timeoutMs);
     const req = request(config.endpoint, {
       method: 'POST',
       agent: false,
-      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      signal,
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(body),
@@ -117,59 +100,169 @@ function failureDetails(error: unknown, signal?: AbortSignal) {
   if (error instanceof HttpStatusError) {
     return { failure: error.status, reason: error.reason, retry_after_seconds: error.retryAfter };
   }
+  if (error instanceof GuardrailError) return { failure: 'guardrail', guardrail_rule_id: error.rule };
   return { failure: error instanceof LLMContractError ? 'contract' : 'network' };
 }
 
-async function completeAttempt(config: LlmConfig, send: typeof requestJson, body: string, signal?: AbortSignal) {
-  const start = performance.now();
-  let usage: z.infer<typeof completionSchema>['usage'];
-  let details: ReturnType<typeof failureDetails> | undefined;
+type Completion = z.infer<typeof completionSchema>;
+type Reply = { choice: Completion['choices'][number]; usage: Completion['usage'] };
+export type Transport = typeof requestJson;
+
+async function timedRequest(config: LlmConfig, send: Transport, body: string, signal?: AbortSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException('LLM timeout', 'TimeoutError')), config.timeoutMs);
+  const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const { promise, reject } = Promise.withResolvers<never>();
+  const abort = () => reject(combined.reason);
+  combined.addEventListener('abort', abort, { once: true });
   try {
-    const response = completionSchema.safeParse(await send(config, body, signal));
-    if (!response.success) {
-      throw new LLMContractError('invalid_output');
-    }
-    usage = response.data.usage;
-    return { choice: response.data.choices[0], usage };
-  } catch (error) {
-    details = failureDetails(error, signal);
-    throw error;
+    return await Promise.race([send(config, body, combined), promise]);
   } finally {
-    console.info(JSON.stringify({
-      model: config.model,
-      latency_ms: Math.round(performance.now() - start),
-      input_tokens: usage?.prompt_tokens ?? null,
-      output_tokens: usage?.completion_tokens ?? null,
-      ...details,
-    }));
+    clearTimeout(timer);
+    combined.removeEventListener('abort', abort);
   }
 }
 
-function retryDelay(error: unknown, attempt: number, timeoutMs: number) {
-  if (error instanceof LLMContractError) throw error;
-  const failure = error instanceof HttpStatusError ? error : new LLMUnavailableError();
-  if (!canRetry(error) || attempt === maxTransportRetries) throw failure;
-  const backoff = 250 * 2 ** attempt;
-  if (!(error instanceof HttpStatusError)) return backoff;
-  const wait = (error.retryAfter ?? 0) * 1000;
-  if (error.dailyLimit || wait >= timeoutMs) throw error;
-  return Math.max(backoff, wait);
+function inspectOutput(choice: Reply['choice'], system: string | undefined, keys: ApiKeys) {
+  const { message } = choice;
+  guardOutput(message, system, keys);
+  for (const raw of [message.content, ...(message.tool_calls ?? []).map((call) => call.function.arguments)]) {
+    if (!raw || !/^\s*[{[]/.test(raw)) continue;
+    try {
+      guardOutput(JSON.parse(raw), system, keys);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
 }
 
-export function createMeteredChatClient(config: LlmConfig, send = requestJson, beforeAttempt?: () => void) {
-  return async (payload: ChatRequest, signal?: AbortSignal, remainingTokens = Infinity) => {
-    const limit = payload.response_format ? classificationTokenLimit : toolTokenLimit;
-    const body = JSON.stringify({ model: config.model, max_tokens: Math.min(limit, remainingTokens), temperature: 0, ...payload });
-    for (let attempt = 0; ; attempt += 1) {
-      signal?.throwIfAborted();
-      beforeAttempt?.();
-      try {
-        return await completeAttempt(config, send, body, signal);
-      } catch (error) {
-        signal?.throwIfAborted();
-        await delay(retryDelay(error, attempt, config.timeoutMs), undefined, { signal });
-      }
+function safeMessages(messages: ChatMessage[], keys: ApiKeys) {
+  return messages.map((message) => {
+    if (message.role === 'assistant') {
+      guardOutput(message.tool_calls, undefined, keys);
+      return message;
     }
+    const scrub = message.role === 'system' ? redact : guardContext;
+    return { ...message, content: scrub(message.content, keys).trim() };
+  });
+}
+
+function transportError(error: unknown) {
+  if (error instanceof LLMContractError || error instanceof HttpStatusError || error instanceof GuardrailError) return error;
+  if (error instanceof Error && error.name === 'TimeoutError') return Object.assign(new LLMUnavailableError(), { code: 'ETIMEDOUT' });
+  if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
+    return Object.assign(new LLMUnavailableError(), { code: error.code });
+  }
+  return new LLMUnavailableError();
+}
+
+type MeterOptions = {
+  now?: () => number;
+  allowFallback?: boolean;
+  onUsage?: (usage: TokenUsage, costUsd: number, estimated: boolean) => void;
+};
+
+type Attempt = {
+  keys: ApiKeys;
+  onUsage?: MeterOptions['onUsage'];
+  provider: LlmConfig;
+  send: Transport;
+  body: string;
+  signal?: AbortSignal;
+  system?: string;
+  data: Attributes;
+  settle: ReturnType<CostWindow['reserve']>;
+};
+
+async function instrumentedAttempt(attempt: Attempt): Promise<Reply> {
+  const { provider, send, body, signal, system, data } = attempt;
+  const start = performance.now();
+  let usage: Completion['usage'];
+  try {
+    const response = completionSchema.safeParse(await timedRequest(provider, send, body, signal));
+    if (!response.success) throw new LLMContractError('invalid_output');
+    usage = response.data.usage;
+    const choice = response.data.choices[0];
+    data.finish_reason = ['tool_calls', 'stop', 'length', 'content_filter'].includes(choice.finish_reason)
+      ? choice.finish_reason : 'other';
+    inspectOutput(choice, system, attempt.keys);
+    return { choice, usage };
+  } catch (error) {
+    Object.assign(data, failureDetails(error, signal));
+    signal?.throwIfAborted();
+    throw transportError(error);
+  } finally {
+    recordUsage(attempt, usage);
+    if (!currentScope()) console.info(JSON.stringify({ ...data, latency_ms: Math.round(performance.now() - start) }));
+  }
+}
+
+function recordUsage({ data, provider, settle, onUsage }: Attempt, usage: Completion['usage']) {
+  const tokens = { input: 0, output: 0, cached: 0 };
+  if (typeof data.failure === 'number') {
+    settle(tokens);
+    data.cost_estimated = false;
+    return;
+  }
+  if (usage) {
+    tokens.input = usage.prompt_tokens;
+    tokens.output = usage.completion_tokens;
+    tokens.cached = Math.min(tokens.input, usage.prompt_tokens_details?.cached_tokens ?? 0);
+    Object.assign(data, { input_tokens: tokens.input, output_tokens: tokens.output, cached_tokens: tokens.cached });
+  }
+  data.cost_estimated = !usage || !provider.rates;
+  data.cost_usd = settle(usage ? tokens : undefined);
+  onUsage?.(tokens, data.cost_usd, data.cost_estimated);
+}
+
+function cacheable({ choice }: Reply) {
+  return !choice.message.refusal && ['stop', 'tool_calls'].includes(choice.finish_reason);
+}
+
+export function createMeteredChatClient(
+  config: LlmConfig, send = requestJson, beforeAttempt?: () => void, { now = Date.now, onUsage, allowFallback = true }: MeterOptions = {},
+) {
+  const keys = providerKeys(config);
+  const { fallback, ...primary } = config;
+  const routing = allowFallback ? config : primary;
+  const budget = new CostWindow();
+  const cache = new ExactCache<Reply>();
+  const resilient = new ResilientLLMAdapter(now);
+
+  return async (payload: ChatRequest, signal?: AbortSignal, remainingTokens = Infinity) => {
+    signal?.throwIfAborted();
+    const scope = currentScope();
+    const account = scope ?? { tenantId: 'local', root: { total_cost_usd: 0 }, tokens: { input: 0, output: 0 } };
+    const limit = payload.response_format ? classificationTokenLimit : toolTokenLimit;
+    const { messages, temperature = 0, ...options } = payload;
+    const safe = safeMessages(messages, keys);
+    const system = safe.find((message) => message.role === 'system')?.content ?? undefined;
+    const deterministic = temperature === 0 && config.cache !== false;
+    const maxOutput = config.maxOutputTokens ?? 12000;
+    const attempt = async (target: LlmProvider, circuit: Circuit) => {
+      const { model, endpoint, apiKey, rates } = target;
+      const provider = { ...primary, model, endpoint, apiKey, rates };
+      const max_tokens = Math.min(maxOutput - account.tokens.output, limit, remainingTokens);
+      const body = JSON.stringify({ model, max_tokens, temperature, ...options, messages: safe });
+      const key = deterministic ? cache.key(account.tenantId, endpoint, body) : undefined;
+      const cached = key && circuit !== 'HALF_OPEN' ? cache.get(key, now()) : undefined;
+      const attributes = {
+        model: redact(model, keys), circuit, fallback_used: target === fallback, cache_hit: Boolean(cached),
+        input_tokens: null, output_tokens: null, cached_tokens: 0, cost_usd: 0, finish_reason: null,
+      };
+      if (cached && scope) {
+        scope.root.cache_hits++;
+        return span('llm.generation', {
+          ...attributes, input_tokens: 0, output_tokens: 0, finish_reason: cached.choice.finish_reason,
+        }, async () => ({ reply: cached, cacheHit: true }));
+      }
+      const settle = budget.reserve(provider, body, max_tokens, account, now(), beforeAttempt);
+      const reply = await span('llm.generation', attributes, (data) =>
+        instrumentedAttempt({ provider, keys, send, body, signal, data, system, settle, onUsage }));
+      if (key && cacheable(reply)) scope?.onSuccess.push(() => cache.set(key, reply, now()));
+      return { reply, cacheHit: false };
+    };
+    return resilient.run(routing, attempt, signal);
   };
 }
 

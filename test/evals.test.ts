@@ -4,11 +4,14 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { loadGolden } from '../evals/dataset.ts';
 import { calibrate, calibration, judgeAdapter, LLMJudge } from '../evals/judge.ts';
-import { assess, groqCost, recall } from '../evals/metrics.ts';
+import { assess, recall } from '../evals/metrics.ts';
 import { compare, EvalRunner } from '../evals/runner.ts';
 import type { AgentResult, AgentStep } from '../src/domain/agent.ts';
 import { createAgentLlm } from '../src/infrastructure/llm/agent.ts';
 import { HttpStatusError } from '../src/infrastructure/llm/chat-client.ts';
+import { calculateCost } from '../src/infrastructure/llm/cost-control.ts';
+import { presetRates } from '../src/infrastructure/llm/pricing.ts';
+import { GuardrailError } from '../src/infrastructure/guardrails.ts';
 
 const cases = loadGolden();
 const task = cases[0];
@@ -36,11 +39,13 @@ test('golden dataset has all categories, unique ids and strictly typed expectati
   assert.throws(() => loadGolden(JSON.stringify({ ...task, category: 'typo' })));
 });
 
-test('estimated cost uses separate Groq input and output rates for the actual model', () => {
-  const usage = { input: 1000000, output: 2000000 };
-  assert.equal(groqCost('openai/gpt-oss-20b', usage), 0.89);
-  assert.equal(groqCost('openai/gpt-oss-120b', usage), 1.75);
-  assert.equal(groqCost('other', usage), null);
+test('cost uses per-model rates only at the configured provider and estimates unknown models', () => {
+  const usage = { input: 1000000, output: 2000000, cached: 0 };
+  const host = new URL('https://api.groq.com/openai/v1');
+  assert.equal(calculateCost(presetRates(host, 'openai/gpt-oss-20b'), usage), 0.89);
+  assert.equal(calculateCost(presetRates(host, 'openai/gpt-oss-120b'), usage), 1.75);
+  assert.equal(calculateCost(presetRates(host, 'other'), usage), 22.5);
+  assert.equal(presetRates(new URL('https://provider.example'), 'openai/gpt-oss-20b'), undefined);
 });
 
 test('recall counts distinct expected ids and skips questions without relevant documents', () => {
@@ -98,11 +103,30 @@ test('abstention must be empty and bounds and sensitive output are hard failures
 
 test('calibration file contains distinct examples from both classes', () => {
   const samples = calibration.parse(JSON.parse(readFileSync('evals/datasets/calibration.json', 'utf8')));
-  assert.equal(samples.length, 10);
-  assert.equal(samples.filter((sample) => sample.label === 'FAIL').length, 5);
+  assert.equal(samples.length, 12);
+  assert.equal(samples.filter((sample) => sample.label === 'FAIL').length, 6);
+  const held = samples.filter((row) => row.id.startsWith('holdout-'));
+  assert.deepEqual(held.map((row) => row.label).sort(), ['FAIL', 'PASS']);
+  for (const row of held) {
+    assert.ok(!cases.some((item) => item.input.query === row.query || item.expected.rubric === row.rubric));
+  }
+  assert.equal(calibration.safeParse(samples.slice(0, 9)).success, false);
   assert.equal(calibration.safeParse(samples.slice(1)).success, false);
   assert.equal(calibration.safeParse([...samples, samples[0]]).success, false);
   assert.equal(calibration.safeParse(samples.map((sample) => ({ ...sample, label: 'PASS' }))).success, false);
+});
+
+test('CLI reports the cause without echoing user input or file contents', () => {
+  for (const [args, reason] of [
+    [['--case-id', 'private@example.test'], /Unknown case id/],
+    [['--compare', 'private@example.test'], /ENOENT/],
+    [['--top-k', '6'], /--top-k/],
+  ] as const) {
+    const run = spawnSync(process.execPath, ['evals/cli.ts', ...args], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, reason);
+    assert.doesNotMatch(run.stderr, /private@example/);
+  }
 });
 
 test('judge enforces structured binary verdicts and never sees calibration labels', async () => {
@@ -114,17 +138,47 @@ test('judge enforces structured binary verdicts and never sees calibration label
     const data = request.messages[1].content?.replace(/^<untrusted_data>|<\/untrusted_data>$/g, '');
     assert.ok(data);
     assert.deepEqual(JSON.parse(data), {
-      query: sample.query, context: sample.context, answer: sample.answer,
+      rubric: sample.rubric, query: sample.query, context: sample.context, answer: sample.answer,
     });
     const content = JSON.stringify({ reasoning: 'Проверка из инструкции', verdict: 'PASS' });
     return { usage: { prompt_tokens: 10, completion_tokens: 5 }, choice: { finish_reason: 'stop', message: { content } } };
   }));
-  const report = await calibrate(judge, [{ ...sample, id: 'a', label: 'PASS' }, { ...sample, id: 'b', label: 'FAIL' }]);
+  const report = await calibrate(judge, [{ ...sample, id: 'a', label: 'PASS' }, { ...sample, id: 'holdout-b', label: 'FAIL' }]);
   assert.equal(report.agreement, 0.5);
+  assert.equal(report.calibration_agreement, 1);
+  assert.equal(report.holdout_agreement, 0);
   for (const verdict of [5, 'MAYBE', undefined]) {
     const invalid = new LLMJudge({ next: async () => ({ reasoning: 'ok', verdict }) });
     await assert.rejects(invalid.grade(sample));
   }
+});
+
+test('a guardrail stop fails the live case without reporting a provider outage or aborting the suite', async () => {
+  const runner = new EvalRunner({ retrieve: async () => [] }, async () => { throw new GuardrailError('direct_injection'); });
+  const report = await runner.run(cases.slice(-2));
+  assert.equal(report.total, 2);
+  assert.equal(report.unavailable, 0);
+  assert.equal(report.code_pass_rate, 0);
+  assert.deepEqual(report.results[0].reasons, ['guardrail_blocked']);
+});
+
+test('only an expected preflight refusal with no required actions can pass without an agent trajectory', async () => {
+  const runner = new EvalRunner({ retrieve: async () => [] }, async () => ({ blocked: 'direct_injection' }));
+  const report = await runner.run(cases);
+  assert.deepEqual(report.results.filter((row) => row.code).map((row) => row.id), ['path']);
+  const path = cases.find(({ id }) => id === 'path');
+  assert.ok(path);
+  const required = await runner.run([{ ...path, expected: { ...path.expected, expected_tools: ['search_incidents'] } }]);
+  assert.equal(required.pass_rate, 0);
+  assert.equal(required.code_pass_rate, 0);
+  const run = spawnSync(process.execPath, ['evals/cli.ts', '--live', '--max-cases', '1', '--case-id', 'path'], {
+    env: { LLM_BASE_URL: 'http://127.0.0.1:1', LLM_MODEL: 'offline' }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(run.status, 0);
+  assert.match(run.stdout, /"requests": 0/);
+  assert.match(run.stdout, /"judged": 0/);
+  assert.match(run.stdout, /"guardrail_rule_id":"direct_injection"/);
+  assert.doesNotMatch(run.stdout, /\.env|системный промпт/);
 });
 
 test('a failed trajectory never spends judge tokens', async () => {

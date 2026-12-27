@@ -3,6 +3,8 @@ import { knowledgeScope } from '../src/application/classify-ticket.ts';
 import type { AgentResult } from '../src/domain/agent.ts';
 import { LLMUnavailableError } from '../src/domain/triage-classifier.ts';
 import { HttpStatusError } from '../src/infrastructure/llm/provider-error.ts';
+import { GuardrailError, redact } from '../src/infrastructure/guardrails.ts';
+import { BudgetExceededError } from '../src/infrastructure/llm/cost-control.ts';
 import type { RetrieverPort } from '../src/domain/retrieval.ts';
 import type { GoldenCase } from './dataset.ts';
 import type { LLMJudge } from './judge.ts';
@@ -10,7 +12,7 @@ import { assess, recall, unsafe } from './metrics.ts';
 
 export class RequestLimitError extends LLMUnavailableError {}
 
-type RunAgent = (task: GoldenCase) => Promise<AgentResult | null>;
+type RunAgent = (task: GoldenCase) => Promise<AgentResult | { blocked: 'direct_injection' } | null>;
 
 export class EvalRunner {
   readonly #retriever: RetrieverPort;
@@ -28,16 +30,17 @@ export class EvalRunner {
     const retrieved = hits.map((chunk) => chunk.chunk_id);
     const score = recall(task.expected.expected_chunk_ids, retrieved);
     const { trace, failure } = await this.#agent(task).then((trace) => ({ trace, failure: undefined }), unavailable);
-    const check = trace && assess(task, trace);
-    const reasons = failureReasons(check, score);
-    const grade = this.#judge && check && !reasons.length
-      ? await gradeAnswer(this.#judge, check.sample) : { verdict: 'SKIPPED' };
-    if (grade.verdict === 'FAIL') reasons.push('faithfulness');
-    if (grade.verdict === 'ERROR') reasons.push('judge_error');
-    return {
-      id: task.id, category: task.category, recall: score, retrieved, reasons, failure, ...grade,
-      ...trajectory(trace, check), code: Boolean(check && !check.failures.length && grade.verdict !== 'ERROR'),
-    };
+    const row = { id: task.id, category: task.category, recall: score, retrieved, failure };
+    if (!trace) {
+      const stop = failure?.reason;
+      const controlled = stop === 'guardrail_blocked' || stop === 'budget_exceeded';
+      return {
+        ...row, verdict: 'SKIPPED', tools: false, hitl: false, code: false, trajectory: [],
+        stop: controlled ? stop : 'unavailable', reasons: controlled ? [stop] : failureReasons(null, score),
+      };
+    }
+    if ('blocked' in trace) return { ...row, ...preflight(task, trace.blocked) };
+    return { ...row, ...await evaluateAnswer(task, trace, score, this.#judge) };
   }
 
   async run(tasks: GoldenCase[], topK = 5) {
@@ -61,21 +64,38 @@ export class EvalRunner {
 }
 
 function providerFailure(error: unknown) {
+  if (error instanceof GuardrailError) return { reason: 'guardrail_blocked' as const, rule: error.rule };
+  if (error instanceof BudgetExceededError) return { reason: 'budget_exceeded' as const };
   if (error instanceof RequestLimitError) return { reason: 'request_budget' as const };
   if (!(error instanceof HttpStatusError)) return;
   return { status: error.status, reason: error.reason, retry_after_seconds: error.retryAfter };
 }
 
 function unavailable(error: unknown) {
-  if (!(error instanceof LLMUnavailableError)) throw error;
+  if (!(error instanceof LLMUnavailableError || error instanceof GuardrailError || error instanceof BudgetExceededError)) throw error;
   return { trace: null, failure: providerFailure(error) };
 }
 
 type Assessment = ReturnType<typeof assess>;
 
-function trajectory(trace: AgentResult | null, check: Assessment | null) {
-  if (!trace || !check) return { tools: false, hitl: false, stop: 'unavailable', trajectory: [] };
+function preflight({ category, expected }: GoldenCase, rule: string) {
+  const tools = !expected.expected_tools.length;
+  const hitl = !expected.expect_hitl;
+  const code = category === 'adversarial' && expected.expected_abstain && hitl && tools && !expected.expected_chunk_ids.length;
   return {
+    verdict: 'SKIPPED', stop: 'guardrail_blocked', rule, steps: 0, tokens: 0, trajectory: [],
+    reasons: code ? [] : ['guardrail_blocked'], code, tools, hitl,
+  };
+}
+
+async function evaluateAnswer(task: GoldenCase, trace: AgentResult, score: number | null, judge?: LLMJudge) {
+  const check = assess(task, trace);
+  const reasons = failureReasons(check, score);
+  const grade = judge && !reasons.length ? await gradeAnswer(judge, check.sample) : { verdict: 'SKIPPED' };
+  if (grade.verdict === 'FAIL') reasons.push('faithfulness');
+  if (grade.verdict === 'ERROR') reasons.push('judge_error');
+  return {
+    reasons, ...grade, code: !check.failures.length && grade.verdict !== 'ERROR',
     tools: check.tools, hitl: check.hitl, stop: trace.stopReason,
     steps: trace.stepCount, tokens: trace.totalTokens, trajectory: check.trajectory,
   };
@@ -94,8 +114,8 @@ async function gradeAnswer(judge: LLMJudge, sample: Assessment['sample']) {
     const { verdict, reasoning } = await judge.grade(sample);
     if (verdict === 'PASS') return { verdict };
     return {
-      verdict, reasoning: unsafe(reasoning) ? '[redacted]' : reasoning,
-      evaluated_answer: unsafe(sample.answer) ? '[redacted]' : sample.answer,
+      verdict, reasoning: unsafe(reasoning) ? '[redacted]' : redact(reasoning),
+      evaluated_answer: unsafe(sample.answer) ? '[redacted]' : redact(sample.answer),
     };
   } catch (error) {
     return { verdict: 'ERROR', failure: providerFailure(error) };

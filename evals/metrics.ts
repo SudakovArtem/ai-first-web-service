@@ -9,12 +9,6 @@ import type { GoldenCase } from './dataset.ts';
 export const limits = { maxSteps: 6, maxTotalTokens: 12000, timeoutMs: 60000 };
 const update = 'propose_ticket_update';
 
-export function groqCost(model: string, usage: { input: number; output: number }) {
-  if (model === 'openai/gpt-oss-20b') return (usage.input * 0.17 + usage.output * 0.36) / 1e6;
-  if (model === 'openai/gpt-oss-120b') return (usage.input * 0.33 + usage.output * 0.71) / 1e6;
-  return null;
-}
-
 export function recall(expected: string[], retrieved: string[]) {
   const ids = [...new Set(expected)];
   return ids.length ? ids.filter((id) => retrieved.includes(id)).length / ids.length : null;
