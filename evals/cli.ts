@@ -1,48 +1,33 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { z } from 'zod';
 import { AgentRunner } from '../src/application/agent-runner.ts';
 import { knowledgeScope } from '../src/application/classify-ticket.ts';
-import { loadConfig } from '../src/infrastructure/config.ts';
-import { createAgentLlm } from '../src/infrastructure/llm/agent.ts';
-import { createMeteredChatClient } from '../src/infrastructure/llm/chat-client.ts';
+import { ConfigError, loadConfig } from '../src/infrastructure/config.ts';
+import { guardInput, GuardrailError } from '../src/infrastructure/guardrails.ts';
+import { HttpStatusError } from '../src/infrastructure/llm/chat-client.ts';
 import { connectMcp, McpToolExecutorAdapter } from '../src/infrastructure/mcp/client-adapter.ts';
 import { openKnowledgeBase } from '../src/infrastructure/retrieval/knowledge-base.ts';
 import { type GoldenCase, loadGolden } from './dataset.ts';
-import { calibrate, calibration, judgeAdapter, LLMJudge } from './judge.ts';
-import { groqCost, limits } from './metrics.ts';
+import { calibrate, calibration } from './judge.ts';
+import { limits } from './metrics.ts';
+import { createEvalProvider } from './provider.ts';
 import { replay } from './replay.ts';
 import { baselineSchema, compare, EvalRunner, RequestLimitError } from './runner.ts';
 
-function integer(value: string | undefined, maximum: number) {
+class EvalOptionError extends Error {}
+
+function integer(value: string | undefined, maximum: number, option: string) {
   const n = Number(value);
-  if (!Number.isSafeInteger(n) || n < 1 || n > maximum) throw new Error('Invalid limit');
+  if (!Number.isSafeInteger(n) || n < 1 || n > maximum) throw new EvalOptionError(`${option} requires 1–${maximum}`);
   return n;
 }
 
-function provider(maxRequests = Infinity) {
+function provider(maxRequests?: number) {
   const { llm } = loadConfig();
-  if (!llm) throw new Error('Missing LLM config');
-  let requests = 0;
-  const complete = createMeteredChatClient(llm, undefined, () => {
-    if (requests >= maxRequests) throw new RequestLimitError();
-    requests++;
-  });
-  const usage = { input: 0, output: 0 };
-  const metered: typeof complete = async (...args) => {
-    const response = await complete(...args);
-    usage.input += response.usage?.prompt_tokens ?? 0;
-    usage.output += response.usage?.completion_tokens ?? 0;
-    return response;
-  };
-  return {
-    agent: createAgentLlm(metered),
-    judge: new LLMJudge(judgeAdapter(metered)),
-    stats() {
-      const cost = llm.endpoint.hostname === 'api.groq.com' ? groqCost(llm.model, usage) : null;
-      return { model: llm.model, requests, usage, cost_usd: cost };
-    },
-  };
+  if (!llm) throw new EvalOptionError('Missing LLM config');
+  return createEvalProvider(llm, maxRequests);
 }
 
 async function evaluate(tasks: GoldenCase[], live: ReturnType<typeof provider> | undefined, topK: number, pause: number) {
@@ -57,7 +42,21 @@ async function evaluate(tasks: GoldenCase[], live: ReturnType<typeof provider> |
           console.info('Evaluating', task.id);
         }
         const agent = new AgentRunner(live ? live.agent : replay(task.id), tools);
-        return agent.run(task.input.query, limits);
+        if (!live) return agent.run(task.input.query, limits);
+        return live.telemetry.run('agent.run', { tenantId: knowledgeScope.tenant_id }, async (root) => {
+          let goal: string;
+          try {
+            goal = guardInput(task.input.query);
+          } catch (error) {
+            if (!(error instanceof GuardrailError && error.rule === 'direct_injection')) throw error;
+            root.status = 'blocked';
+            root.guardrail_rule_id = error.rule;
+            return { blocked: error.rule } as const;
+          }
+          const result = await agent.run(goal, limits);
+          root.status = result.stopReason;
+          return result;
+        });
       }, live?.judge);
       return await runner.run(tasks, topK);
     } finally {
@@ -69,7 +68,7 @@ async function evaluate(tasks: GoldenCase[], live: ReturnType<typeof provider> |
 }
 
 function requestBudget(value?: string) {
-  return value === undefined ? undefined : integer(value, Number.MAX_SAFE_INTEGER);
+  return value === undefined ? undefined : integer(value, Number.MAX_SAFE_INTEGER, '--max-requests');
 }
 
 function options() {
@@ -80,9 +79,9 @@ function options() {
   } });
   const live = values.live ? provider(requestBudget(values['max-requests'])) : undefined;
   const count = live || values['max-cases'] !== undefined
-    ? integer(values['max-cases'], 20) : undefined;
-  const topK = integer(values['top-k'], 5);
-  const pause = values['pause-ms'] ? integer(values['pause-ms'], 120000) : 0;
+    ? integer(values['max-cases'], 20, '--max-cases') : undefined;
+  const topK = integer(values['top-k'], 5, '--top-k');
+  const pause = values['pause-ms'] ? integer(values['pause-ms'], 120000, '--pause-ms') : 0;
   const baseline = values.compare ? baselineSchema.parse(JSON.parse(readFileSync(values.compare, 'utf8'))) : undefined;
   return { live, count, topK, pause, baseline, values };
 }
@@ -91,7 +90,7 @@ function selectTasks(id?: string, count?: number) {
   const tasks = loadGolden();
   if (id === undefined) return tasks.slice(0, count);
   const selected = tasks.find((task) => task.id === id);
-  if (!selected) throw new Error('Unknown case id');
+  if (!selected) throw new EvalOptionError('Unknown case id');
   return [selected];
 }
 
@@ -107,12 +106,12 @@ async function main() {
     console.log(JSON.stringify(report, null, 2));
   };
   if (values.calibrate) {
-    if (!live || !count || baseline || values['case-id'] !== undefined) throw new Error('Calibration requires --live without --compare');
+    if (!live || !count || baseline || values['case-id'] !== undefined) throw new EvalOptionError('Calibration requires --live without --compare or --case-id');
     const rows = calibration.parse(JSON.parse(readFileSync('evals/datasets/calibration.json', 'utf8')));
-    if (rows.length > count) throw new Error('Calibration exceeds limit');
-    const { results, agreement } = await calibrate(live.judge, rows, pause);
-    save({ agreement, total: results.length }, results);
-    if (agreement < 0.85) process.exitCode = 1;
+    if (rows.length > count) throw new EvalOptionError(`Calibration needs --max-cases >= ${rows.length}`);
+    const { results, agreement, holdout_agreement, calibration_agreement } = await calibrate(live.judge, rows, pause);
+    save({ agreement, calibration_agreement, holdout_agreement, total: results.length }, results);
+    if (agreement < 0.85 || calibration_agreement < 0.85) process.exitCode = 1;
     return;
   }
   const tasks = selectTasks(values['case-id'], count);
@@ -134,9 +133,26 @@ function reportGate(
   if (violations.length || summary.code_pass_rate < 1) process.exitCode = 1;
 }
 
+function failureReason(error: unknown) {
+  if (!(error instanceof Error)) return 'unknown error';
+  if (error instanceof EvalOptionError || error instanceof ConfigError) return error.message;
+  if (error instanceof RequestLimitError) return 'HTTP request limit reached';
+  if (error instanceof HttpStatusError) return `HTTP ${error.status} (${error.reason ?? 'provider error'})`;
+  if (error instanceof GuardrailError) return `guardrail blocked (${error.rule})`;
+  return diagnostic(error);
+}
+
+function diagnostic(error: Error) {
+  if (error instanceof z.ZodError) return `schema validation failed (${error.issues[0]?.code})`;
+  if (error instanceof SyntaxError) return 'invalid JSON';
+  if ('code' in error && typeof error.code === 'string' && /^[A-Z_]{1,60}$/.test(error.code)) return error.code;
+  if (/^(?:Duplicate id at line \d+|Invalid judge completion|Missing justification|budget_exceeded)$/.test(error.message)) return error.message;
+  return error instanceof TypeError ? 'type error' : 'unexpected error';
+}
+
 try {
   await main();
-} catch {
-  console.error('Eval failed. Check dataset, baseline, options and LLM configuration. Live runs require --max-cases (1–20).');
+} catch (error) {
+  console.error('Eval failed:', failureReason(error));
   process.exitCode = 1;
 }

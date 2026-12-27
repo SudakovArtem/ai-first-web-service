@@ -21,6 +21,9 @@ jobs:
         env:
           LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
           LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_INPUT_USD_PER_MILLION: ${{ vars.LLM_INPUT_USD_PER_MILLION }}
+          LLM_CACHED_INPUT_USD_PER_MILLION: ${{ vars.LLM_CACHED_INPUT_USD_PER_MILLION }}
+          LLM_OUTPUT_USD_PER_MILLION: ${{ vars.LLM_OUTPUT_USD_PER_MILLION }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
         run: npm run eval:live -- --max-cases 20 --pause-ms 35000 --compare evals/baseline.json --out report.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
