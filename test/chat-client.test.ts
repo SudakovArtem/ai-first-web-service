@@ -130,6 +130,16 @@ function errorResponse(error: object, headers = {}) {
   return Object.assign(Readable.from([Buffer.from(JSON.stringify({ error }))]), { headers });
 }
 
+test('a Retry-After on service unavailability prevents premature retries', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  const error = await providerError(503, errorResponse({}, { 'retry-after': '45' }));
+  assert.equal(error.retryAfter, 45);
+  let attempts = 0;
+  const complete = createChatClient(llm, async () => { attempts++; throw error; });
+  await assert.rejects(complete(request), { status: 503 });
+  assert.equal(attempts, 1);
+});
+
 test('Groq daily limit does not retry and logs only safe diagnostics', async (t) => {
   const logs = t.mock.method(console, 'info', () => {});
   const error = await providerError(429, errorResponse({
